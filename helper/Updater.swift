@@ -57,14 +57,28 @@ struct UpdatesTab: View {
 
     var body: some View {
         Form {
-            Text("TV Lights \(updates.version)")
-            if updates.available {
-                Toggle("Download and install updates automatically", isOn: $updates.automatic)
-                if !updates.lastCheck.isEmpty { Text("Last checked: \(updates.lastCheck)").foregroundColor(.secondary) }
-                Button("Check for Updates…") { updates.check() }
-            } else {
-                Text("Updates aren't set up in this build.").foregroundColor(.secondary)
+            Section {
+                HStack(spacing: 12) {
+                    Image(nsImage: NSApp.applicationIconImage).resizable().frame(width: 48, height: 48)
+                    VStack(alignment: .leading) {
+                        Text("TV Lights").font(.headline)
+                        Text("Version \(updates.version)").foregroundColor(.secondary)
+                    }
+                }
             }
+            Section {
+                if updates.available {
+                    Toggle("Download and install updates automatically", isOn: $updates.automatic)
+                    HStack {
+                        Text(updates.lastCheck.isEmpty ? "Not checked yet" : "Last checked: \(updates.lastCheck)").foregroundColor(.secondary)
+                        Spacer()
+                        Button("Check for Updates…") { updates.check() }
+                    }
+                } else {
+                    Text("Updates aren't set up in this build.").foregroundColor(.secondary)
+                }
+            } header: { Text("Updates") }
         }
+        .formStyle(.grouped)
     }
 }

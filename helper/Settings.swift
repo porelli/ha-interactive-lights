@@ -459,38 +459,70 @@ struct ConnectionTab: View {
     init(model: SettingsModel) { self.model = model; self.discovery = model.discovery }
 
     var body: some View {
-        Form {
-            Section(header: Text("Home Assistant on this network")) {
-                if discovery.servers.isEmpty {
-                    Text("Searching…").foregroundColor(.secondary)
-                } else {
-                    ForEach(discovery.servers) { s in
-                        HStack {
-                            VStack(alignment: .leading) { Text(s.name); Text(s.url).font(.caption).foregroundColor(.secondary) }
-                            Spacer()
-                            Button("Use") { model.use(s) }
+        VStack(spacing: 0) {
+            Form {
+                Section {
+                    if discovery.servers.isEmpty {
+                        HStack(spacing: 8) {
+                            ProgressView().controlSize(.small)
+                            Text("Looking for Home Assistant on this network… or type its address below.").foregroundColor(.secondary)
+                        }
+                    } else {
+                        ForEach(discovery.servers) { s in
+                            HStack {
+                                Image(systemName: "house.fill").foregroundColor(.accentColor)
+                                VStack(alignment: .leading) { Text(s.name); Text(s.url).font(.caption).foregroundColor(.secondary) }
+                                Spacer()
+                                Button("Use") { model.use(s) }
+                            }
                         }
                     }
+                } header: { Text("1. Find Home Assistant") }
+
+                Section {
+                    TextField("Address", text: $model.url, prompt: Text("http://homeassistant.local:8123"))
+                    SecureField("Access token", text: $model.token, prompt: Text("paste a long-lived access token"))
+                    HStack {
+                        Text("The token needs an admin user: TV Lights fires events and edits labels.")
+                            .font(.caption).foregroundColor(.secondary)
+                        Spacer()
+                        Button("Create a token…") { model.openTokenPage() }.disabled(model.url.isEmpty)
+                    }
+                } header: { Text("2. Connect") } footer: {
+                    Text("Create token opens your Home Assistant profile → Security. Under Long-lived access tokens, choose Create token, name it TV Lights, and paste it above.")
+                        .font(.caption).foregroundColor(.secondary)
                 }
             }
-            Section(header: Text("Connection")) {
-                TextField("URL", text: $model.url, prompt: Text("http://homeassistant.local:8123"))
-                SecureField("Access token", text: $model.token)
-                HStack {
-                    Button("Create a token in Home Assistant…") { model.openTokenPage() }.disabled(model.url.isEmpty)
-                    Spacer()
-                    Button("Test") { model.test() }.disabled(model.url.isEmpty || model.token.isEmpty || model.testing)
-                    Button("Save and restart") { model.saveAndRestart() }
-                        .keyboardShortcut(.defaultAction)
-                        .disabled(model.url.isEmpty || model.token.isEmpty)
-                }
-                if !model.testStatus.isEmpty { Text(model.testStatus).font(.callout) }
-                Text("The token needs an admin user: TV Lights fires events and edits light labels. In Home Assistant, open your profile → Security → Long-lived access tokens → Create token, then paste it here.")
-                    .font(.caption).foregroundColor(.secondary)
+            .formStyle(.grouped)
+            .scrollIndicators(.visible)
+
+            Divider()
+            HStack {
+                status
+                Spacer()
+                Button("Test") { model.test() }.disabled(model.url.isEmpty || model.token.isEmpty || model.testing)
+                Button("Save and restart") { model.saveAndRestart() }
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(model.url.isEmpty || model.token.isEmpty)
             }
+            .padding(12)
         }
         .onAppear { discovery.start() }
         .onDisappear { discovery.stop() }
+    }
+
+    @ViewBuilder private var status: some View {
+        if model.testing {
+            HStack(spacing: 6) { ProgressView().controlSize(.small); Text("Connecting…") }
+        } else if model.testStatus.hasPrefix("Connected") {
+            Label(model.testStatus, systemImage: "checkmark.circle.fill").foregroundColor(.green)
+        } else if model.testStatus.hasPrefix("Failed") || model.testStatus.hasPrefix("Couldn") {
+            Label(model.testStatus, systemImage: "xmark.octagon.fill").foregroundColor(.red).lineLimit(2)
+        } else if !model.testStatus.isEmpty {
+            Label(model.testStatus, systemImage: "info.circle").foregroundColor(.secondary).lineLimit(2)
+        } else {
+            Text(model.config.isConfigured ? "Saved settings in use." : "Not set up yet.").foregroundColor(.secondary)
+        }
     }
 }
 
@@ -608,6 +640,7 @@ struct PermissionsTab: View {
                 Button("Restart TV Lights") { restartViaLaunchd() }
             }
         }
+        .formStyle(.grouped)
         .onAppear { model.refreshPermissions() }
         .onReceive(poll) { _ in model.refreshPermissions() }
     }
@@ -642,27 +675,44 @@ struct PermissionsTab: View {
 
 struct TuningTab: View {
     @ObservedObject var model: SettingsModel
+    enum Page: String, CaseIterable, Identifiable { case music = "Microphone & music", screen = "Screen"; var id: String { rawValue } }
+    @State private var page = Page.music
 
     var body: some View {
-        Form {
-            Section(header: Text("Microphone")) {
-                meter
-                calibrationView
+        VStack(spacing: 0) {
+            Picker("", selection: $page) { ForEach(Page.allCases) { Text($0.rawValue).tag($0) } }
+                .pickerStyle(.segmented).labelsHidden().frame(maxWidth: 360).padding(.top, 4)
+            Form {
+                if page == .music {
+                    Section(header: Text("Microphone")) {
+                        meter
+                        calibrationView
+                    }
+                    Section(header: Text("Music")) {
+                        slider("Silence gate", $model.config.min_level_db, -80 ... -20, "%.0f dBFS", hint: "Sound quieter than this is ignored (the orange line on the meter).")
+                        slider("Beat clarity", $model.config.beat_clarity, 0.05...0.6, "%.2f", hint: "How steady the rhythm must be before the lights follow. Raise it if noise makes them flash.")
+                        slider("Lone-hit threshold", $model.config.lone_hit_db, 6...30, "%.0f dB", hint: "Without a steady beat, only hits this far above the room noise count.")
+                        slider("Beat sensitivity", $model.config.sensitivity, 0.5...4, "%.1f", hint: "Higher = fewer beats.")
+                        slider("Minimum gap between beats", $model.config.min_interval, 0.1...1, "%.2f s")
+                    }
+                } else {
+                    Section(header: Text("Screen")) {
+                        slider("Updates per second", $model.config.screen_fps, 1...12, "%.0f")
+                        slider("Smoothing", $model.config.screen_smoothing, 0.1...1, "%.2f", hint: "1 = none: the bulbs glide between colours by themselves.")
+                        slider("Saturation boost", $model.config.screen_saturation, 0.5...2, "%.2f")
+                        slider("Brightness gain", $model.config.screen_brightness_gain, 0.5...3, "%.2f")
+                    }
+                }
             }
-            Section(header: Text("Music")) {
-                slider("Silence gate", $model.config.min_level_db, -80 ... -20, "%.0f dBFS", hint: "sound quieter than this is ignored (the line on the meter)")
-                slider("Beat clarity", $model.config.beat_clarity, 0.05...0.6, "%.2f", hint: "how steady the rhythm must be before the lights follow; raise it if noise makes them flash")
-                slider("Lone-hit threshold", $model.config.lone_hit_db, 6...30, "%.0f dB", hint: "without a steady beat, only hits this far above the room noise count")
-                slider("Beat sensitivity", $model.config.sensitivity, 0.5...4, "%.1f", hint: "higher = fewer beats")
-                slider("Minimum gap between beats", $model.config.min_interval, 0.1...1, "%.2f s")
+        .formStyle(.grouped)
+        .scrollIndicators(.visible)
+            Divider()
+            HStack {
+                Text("Changes apply after Save and restart.").font(.caption).foregroundColor(.secondary)
+                Spacer()
+                Button("Save and restart") { model.saveTuning() }.keyboardShortcut(.defaultAction)
             }
-            Section(header: Text("Screen")) {
-                slider("Updates per second", $model.config.screen_fps, 1...12, "%.0f")
-                slider("Smoothing", $model.config.screen_smoothing, 0.1...1, "%.2f", hint: "1 = none")
-                slider("Saturation boost", $model.config.screen_saturation, 0.5...2, "%.2f")
-                slider("Brightness gain", $model.config.screen_brightness_gain, 0.5...3, "%.2f")
-            }
-            HStack { Spacer(); Button("Save and restart") { model.saveTuning() } }
+            .padding(12)
         }
         .onAppear { model.startMeter() }
         .onDisappear { model.stopMeter() }
@@ -722,10 +772,14 @@ struct TuningTab: View {
         }
     }
 
+    /// One compact row: name, slider, value; the hint underneath.
     func slider(_ title: String, _ value: Binding<Double>, _ range: ClosedRange<Double>, _ fmt: String, hint: String? = nil) -> some View {
-        VStack(alignment: .leading) {
-            HStack { Text(title); Spacer(); Text(String(format: fmt, value.wrappedValue)).monospacedDigit() }
-            Slider(value: value, in: range)
+        VStack(alignment: .leading, spacing: 2) {
+            HStack {
+                Text(title).frame(width: 190, alignment: .leading)
+                Slider(value: value, in: range).labelsHidden()
+                Text(String(format: fmt, value.wrappedValue)).monospacedDigit().frame(width: 76, alignment: .trailing)
+            }
             if let hint { Text(hint).font(.caption).foregroundColor(.secondary) }
         }
     }
@@ -742,7 +796,7 @@ final class SettingsWindowController {
 
     func show() {
         if window == nil {
-            let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 660, height: 520),
+            let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 680, height: 680),
                              styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
             w.title = "TV Lights"
             w.isReleasedWhenClosed = false
