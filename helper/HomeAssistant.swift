@@ -13,7 +13,8 @@ final class HomeAssistant {
     private var nextId = 1
     private var subscriptionId = 0
     private var authenticated = false
-    private var lastPong = Date()
+    private var pingSentAt: Date?           // an unanswered ping, if any
+    private(set) var everConnected = false
     private var pingTimer: Timer?
     private var generation = 0
     private var pending: [Int: ([String: Any]) -> Void] = [:]
@@ -97,17 +98,24 @@ final class HomeAssistant {
             NotificationCenter.default.post(name: Self.connectionChanged, object: self)
             subscriptionId = newId()
             send(["id": subscriptionId, "type": "subscribe_entities", "entity_ids": watched])
-            lastPong = Date()
+            everConnected = true
+            pingSentAt = nil
+            // Keep-alive: the connection is dead only if a ping goes unanswered for 20 s. A timer that
+            // fires late (the Mac was busy or asleep) just sends the next ping late.
             pingTimer = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in
                 guard let self else { return }
-                if Date().timeIntervalSince(self.lastPong) > 75 { self.reconnect(after: 5, reason: "no pong"); return }
-                self.send(["id": self.newId(), "type": "ping"])
+                if let sent = self.pingSentAt {
+                    if Date().timeIntervalSince(sent) > 20 { self.reconnect(after: 5, reason: "no pong"); return }
+                } else {
+                    self.pingSentAt = Date()
+                    self.send(["id": self.newId(), "type": "ping"])
+                }
             }
         case "auth_invalid":
             log("HA rejected the token: \(msg["message"] ?? "")")
             reconnect(after: 300, reason: "auth_invalid")
         case "pong":
-            lastPong = Date()
+            pingSentAt = nil
         case "result":
             if let id = msg["id"] as? Int, let done = pending.removeValue(forKey: id) { done(msg); return }
             if (msg["success"] as? Bool) == false { log("HA error: \(msg["error"] ?? "")") }

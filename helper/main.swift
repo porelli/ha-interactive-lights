@@ -19,6 +19,7 @@ setvbuf(stdout, nil, _IOLBF, 0)
 // MARK: - Main
 
 let args = CommandLine.arguments
+var noAppNap: NSObjectProtocol?   // held for the life of the app
 let agentLabel = Bundle.main.bundleIdentifier ?? "ha-interactive-lights"
 
 /// Opened by hand (Finder, `open`, or Sparkle's relaunch) rather than by launchd: start the
@@ -93,6 +94,10 @@ if args.contains("--listen") {
 } else {
     let app = NSApplication.shared
     app.setActivationPolicy(.accessory)
+    // No App Nap: an idle menu-bar app gets its timers deferred, which delayed the HA keep-alive (and
+    // looked like a dead connection) and would slow the reaction when music starts. The Mac can still sleep.
+    noAppNap = ProcessInfo.processInfo.beginActivity(options: [.userInitiatedAllowingIdleSystemSleep, .latencyCritical],
+                                                     reason: "Follows Home Assistant and drives lights in real time")
     let ha = HomeAssistant(config: config)
     let menuBar = MenuBar(ha: ha)
     let updates = UpdatesModel()

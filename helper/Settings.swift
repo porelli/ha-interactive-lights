@@ -95,6 +95,7 @@ final class SettingsModel: ObservableObject {
     @Published var connected = false
     @Published var connectedVersion = ""
     @Published var connectionError = ""
+    @Published var everConnected = false
     private var connectionObserver: NSObjectProtocol?
     @Published var testing = false
 
@@ -176,6 +177,7 @@ final class SettingsModel: ObservableObject {
         connected = ha?.isConnected ?? false
         connectedVersion = ha?.haVersion ?? ""
         connectionError = ha?.lastError ?? ""
+        everConnected = ha?.everConnected ?? false
     }
 
     func openTokenPage() {
@@ -540,7 +542,7 @@ struct ConnectionTab: View {
         } else if model.connected {
             Label("Connected", systemImage: "checkmark.circle.fill").foregroundColor(.green)
         } else if model.config.isConfigured {
-            Label("Not connected", systemImage: "xmark.octagon.fill").foregroundColor(.red)
+            Label(model.everConnected ? "Reconnecting…" : "Not connected", systemImage: "xmark.octagon.fill").foregroundColor(.red)
         } else {
             Text("Not set up yet.").foregroundColor(.secondary)
         }
@@ -558,7 +560,7 @@ struct ConnectionTab: View {
             } else if model.config.isConfigured {
                 Image(systemName: "xmark.octagon.fill").font(.title).foregroundColor(.red)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("Not connected to Home Assistant").bold()
+                    Text(model.everConnected ? "Reconnecting to Home Assistant…" : "Not connected to Home Assistant").bold()
                     Text(model.connectionError.isEmpty ? "Connecting to \(model.config.httpBase)…"
                          : "\(model.connectionError). Retrying automatically; check the address and token below.")
                         .font(.caption).foregroundColor(.secondary)

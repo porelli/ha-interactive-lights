@@ -29,7 +29,7 @@ final class MenuBar: NSObject, NSMenuDelegate {
 
     private var statusText: String {
         guard configured else { return "Not set up yet: open Settings…" }
-        guard connected else { return "Not connected to Home Assistant" }
+        guard connected else { return ha.everConnected ? "Reconnecting to Home Assistant…" : "Not connected to Home Assistant" }
         switch mode {
         case "Auto": return musicActive ? "Auto: following the beat" : "Auto: waiting for a player to start"
         case "Music": return "Music: following the beat"
