@@ -99,8 +99,8 @@ final class SettingsModel: ObservableObject {
     @Published var busy = false
 
     // Permissions
-    @Published var micStatus = ""
-    @Published var screenStatus = ""
+    @Published var micStatus = PermissionState.notAsked
+    @Published var screenStatus = PermissionState.notAsked
 
     init(configPath: String, config: Config, ha: HomeAssistant?) {
         self.configPath = configPath
@@ -269,13 +269,16 @@ final class SettingsModel: ObservableObject {
     // MARK: Permissions
 
     func refreshPermissions() {
+        let mic: PermissionState
         switch AVCaptureDevice.authorizationStatus(for: .audio) {
-        case .authorized: micStatus = "Allowed"
-        case .denied: micStatus = "Not allowed"
-        case .restricted: micStatus = "Restricted"
-        default: micStatus = "Not asked yet"
+        case .authorized: mic = .granted
+        case .denied: mic = .denied
+        case .restricted: mic = .restricted
+        default: mic = .notAsked
         }
-        screenStatus = CGPreflightScreenCaptureAccess() ? "Allowed" : "Not allowed"
+        let screen: PermissionState = CGPreflightScreenCaptureAccess() ? .granted : .denied
+        if mic != micStatus { micStatus = mic }          // only publish changes: the tab polls this
+        if screen != screenStatus { screenStatus = screen }
     }
 
     func requestMicrophone() {
@@ -433,32 +436,83 @@ struct PlayersTab: View {
     }
 }
 
+enum PermissionState: Equatable {
+    case granted, denied, notAsked, restricted
+
+    var title: String {
+        switch self {
+        case .granted: return "Granted"
+        case .denied: return "Not granted"
+        case .notAsked: return "Not asked yet"
+        case .restricted: return "Blocked by a device policy"
+        }
+    }
+    var symbol: String {
+        switch self {
+        case .granted: return "checkmark.circle.fill"
+        case .denied, .restricted: return "xmark.octagon.fill"
+        case .notAsked: return "questionmark.circle.fill"
+        }
+    }
+    var color: Color {
+        switch self {
+        case .granted: return .green
+        case .denied, .restricted: return .red
+        case .notAsked: return .orange
+        }
+    }
+}
+
 struct PermissionsTab: View {
     @ObservedObject var model: SettingsModel
+    // Grants made in System Settings show up without pressing anything.
+    private let poll = Timer.publish(every: 2, on: .main, in: .common).autoconnect()
 
     var body: some View {
         Form {
-            Section(header: Text("Microphone (music mode)")) {
-                HStack {
-                    Text(model.micStatus)
-                    Spacer()
-                    Button("Request") { model.requestMicrophone() }
-                    Button("Open System Settings") { model.openPrivacy("Privacy_Microphone") }
-                }
-            }
-            Section(header: Text("Screen Recording (screen mode)")) {
-                HStack {
-                    Text(model.screenStatus)
-                    Spacer()
-                    Button("Request") { model.requestScreen() }
-                    Button("Open System Settings") { model.openPrivacy("Privacy_ScreenCapture") }
-                }
-            }
-            Text("If Request shows no dialog, macOS isn't allowed to ask on this Mac. Turn TV Lights on in System Settings instead (use + and pick TV Lights.app if it isn't listed), then press Refresh.")
+            summary
+            permission("Microphone", state: model.micStatus,
+                       need: "Music and Auto modes listen to the room through it.",
+                       request: model.requestMicrophone, pane: "Privacy_Microphone")
+            permission("Screen Recording", state: model.screenStatus,
+                       need: "Screen mode samples the picture's colours.",
+                       request: model.requestScreen, pane: "Privacy_ScreenCapture")
+            Text("If Request shows no dialog, macOS isn't allowed to ask on this Mac: turn TV Lights on in System Settings instead (use + and pick TV Lights.app if it isn't listed). macOS can keep reporting Screen Recording as not granted until TV Lights restarts.")
                 .font(.caption).foregroundColor(.secondary)
-            Button("Refresh") { model.refreshPermissions() }
+            HStack {
+                Button("Refresh") { model.refreshPermissions() }
+                Button("Restart TV Lights") { restartViaLaunchd() }
+            }
         }
         .onAppear { model.refreshPermissions() }
+        .onReceive(poll) { _ in model.refreshPermissions() }
+    }
+
+    private var summary: some View {
+        let missing = [model.micStatus, model.screenStatus].filter { $0 != .granted }.count
+        return Label(missing == 0 ? "All permissions granted" : "\(missing) of 2 permissions not granted",
+                     systemImage: missing == 0 ? "checkmark.seal.fill" : "exclamationmark.triangle.fill")
+            .font(.headline)
+            .foregroundColor(missing == 0 ? .green : .orange)
+    }
+
+    private func permission(_ name: String, state: PermissionState, need: String,
+                            request: @escaping () -> Void, pane: String) -> some View {
+        Section(header: Text(name)) {
+            HStack(alignment: .top) {
+                Image(systemName: state.symbol).foregroundColor(state.color).font(.title2)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(state.title).bold().foregroundColor(state.color)
+                    Text(state == .granted ? need : need + " Without it, that mode does nothing.")
+                        .font(.caption).foregroundColor(.secondary)
+                }
+                Spacer()
+                if state != .granted {
+                    Button("Request", action: request)
+                }
+                Button("Open System Settings") { model.openPrivacy(pane) }
+            }
+        }
     }
 }
 
