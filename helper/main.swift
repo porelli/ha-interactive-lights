@@ -96,12 +96,12 @@ if args.contains("--listen") {
     let ha = HomeAssistant(config: config)
     let menuBar = MenuBar(ha: ha)
     let updates = UpdatesModel()
-    let settings = SettingsWindowController(model: SettingsModel(configPath: configPath, config: config, ha: ha), updates: updates)
+    let settings = SettingsWindowController(model: SettingsModel(configPath: configPath, config: config, ha: ha, mic: mic), updates: updates)
     menuBar.configured = config.isConfigured
     menuBar.onSettings = { settings.show() }
     if updates.available { menuBar.onCheckForUpdates = { updates.check() } }
     updates.start()
-    mic.onBeat = { beat in DispatchQueue.main.async { ha.fire(config.event_type, beat.payload) } }
+    mic.onBeat = { beat in ha.fire(config.event_type, beat.payload) }   // already on the main queue
     screen.onColors = { zones in ha.fire(config.screen_event_type, ["zones": zones.mapValues { $0.payload }]) }
     ha.onConnectionChange = { menuBar.connected = $0 }
     ha.onStateChange = { entity, state in

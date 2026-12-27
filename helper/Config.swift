@@ -18,6 +18,8 @@ struct Config: Codable {
     var min_interval: Double = 0.25 // seconds between beats sent to HA
     var sensitivity: Double = 1.5   // standard deviations above the recent mean
     var min_level_db: Double = -55  // ignore audio quieter than this (dBFS)
+    var beat_clarity: Double = 0.2  // how periodic the onsets must be before beats are sent (0-1)
+    var lone_hit_db: Double = 14    // without a steady beat, a hit must rise this far above the noise floor
     var screen_entity: String = "binary_sensor.screen_sync_active"
     var mode_entity: String = "input_select.tv_lights_mode"
     var screen_event_type: String = "screen_sync_colors"
@@ -28,7 +30,7 @@ struct Config: Codable {
     var screen_smoothing: Double = 1.0  // share of the way to the new colour per update (1 = none: the bulbs glide)
 
     enum CodingKeys: String, CodingKey {
-        case ha_url, token, active_entity, event_type, min_interval, sensitivity, min_level_db
+        case ha_url, token, active_entity, event_type, min_interval, sensitivity, min_level_db, beat_clarity, lone_hit_db
         case screen_entity, mode_entity, screen_event_type, screen_fps, screen_min_change, screen_saturation, screen_brightness_gain, screen_smoothing
     }
 
@@ -41,6 +43,8 @@ struct Config: Codable {
         min_interval = try c.decodeIfPresent(Double.self, forKey: .min_interval) ?? min_interval
         sensitivity = try c.decodeIfPresent(Double.self, forKey: .sensitivity) ?? sensitivity
         min_level_db = try c.decodeIfPresent(Double.self, forKey: .min_level_db) ?? min_level_db
+        beat_clarity = try c.decodeIfPresent(Double.self, forKey: .beat_clarity) ?? beat_clarity
+        lone_hit_db = try c.decodeIfPresent(Double.self, forKey: .lone_hit_db) ?? lone_hit_db
         screen_entity = try c.decodeIfPresent(String.self, forKey: .screen_entity) ?? screen_entity
         mode_entity = try c.decodeIfPresent(String.self, forKey: .mode_entity) ?? mode_entity
         screen_event_type = try c.decodeIfPresent(String.self, forKey: .screen_event_type) ?? screen_event_type

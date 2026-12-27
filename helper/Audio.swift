@@ -89,12 +89,22 @@ final class BeatDetector {
     func resetReport() { beatsSinceReport = 0; levelSum = 0; frames = 0; confidenceSum = 0; confidenceCount = 0; rejectedNoise = 0 }
     var averageConfidence: Float { confidenceCount > 0 ? confidenceSum / Float(confidenceCount) : 0 }
 
-    /// Tempo locks only on a clearly periodic onset pattern; noise, speech and a fan don't reach it.
-    static let lockConfidence: Float = 0.2
-    /// How far (dB) a hit must rise above the bass noise floor: a little with a steady beat (a bass
-    /// line fills the gaps between kicks), a lot without one.
+    /// How far (dB) a hit must rise above the bass noise floor with a steady beat (a bass line fills
+    /// the gaps between kicks). Without one it's `lone_hit_db`; the tempo locks only when the onsets
+    /// are at least `beat_clarity` periodic, which noise, speech and a fan don't reach.
     static let minContrast: Float = 2
-    static let loneHitContrast: Float = 14
+
+    /// Live readings for the Settings meter, read from the main thread.
+    struct Reading { var level: Double = -120; var clarity: Double = 0; var bpm: Double = 0; var beats = 0; var noise = 0
+                     var peakContrast: Double = 0 }   // biggest onset above the noise floor since resetPeak()
+    private let readingLock = NSLock()
+    private var _reading = Reading()
+    var reading: Reading { readingLock.lock(); defer { readingLock.unlock() }; return _reading }
+    private var totalBeats = 0, totalNoise = 0
+    private var meterLevel: Double = -120
+    private var peakContrast: Float = 0
+    private var peakResetRequested = false
+    func resetPeak() { readingLock.lock(); peakResetRequested = true; readingLock.unlock() }
 
     func process(_ input: UnsafePointer<Float>, count: Int) {
         samples.append(contentsOf: UnsafeBufferPointer(start: input, count: count))
@@ -108,6 +118,14 @@ final class BeatDetector {
         let rms = vDSP.rootMeanSquare(frame)
         let levelDb = Double(20 * log10(max(rms, 1e-9)))
         clock += 1 / frameRate
+        meterLevel = levelDb > meterLevel ? levelDb : meterLevel + 0.15 * (levelDb - meterLevel)   // fast up, slow down
+        defer {
+            readingLock.lock()
+            if peakResetRequested { peakContrast = 0; peakResetRequested = false }
+            _reading = Reading(level: meterLevel, clarity: Double(confidence), bpm: bpm, beats: totalBeats, noise: totalNoise,
+                               peakContrast: Double(peakContrast))
+            readingLock.unlock()
+        }
         levelSum += levelDb; frames += 1
 
         let windowed = vDSP.multiply(frame, window)
@@ -156,8 +174,9 @@ final class BeatDetector {
         // it; a kick drum does. Without a steady beat, only a really big hit counts.
         let floor = bassHistory.sorted()[bassHistory.count / 5]
         let contrast = bass - floor
-        guard contrast >= (period > 0 ? Self.minContrast : Self.loneHitContrast) else {
-            rejectedNoise += 1
+        peakContrast = max(peakContrast, contrast)
+        guard contrast >= (period > 0 ? Self.minContrast : Float(config.lone_hit_db)) else {
+            rejectedNoise += 1; totalNoise += 1
             return
         }
         let strength = Double(min(1, flux / fluxPeak))
@@ -173,7 +192,7 @@ final class BeatDetector {
         }
 
         lastBeat = clock
-        beatsSinceReport += 1
+        beatsSinceReport += 1; totalBeats += 1
         beatFlux = beatFlux == 0 ? flux : beatFlux + 0.15 * (flux - beatFlux)
         // Colour: a family set by the sound (warm for bass-heavy, cool for bright) that drifts a few
         // degrees on every beat and jumps on accents, kept within ±50° of the family. Brightness
@@ -211,7 +230,7 @@ final class BeatDetector {
         confidence = best > minLag ? max(0, ac[best] / e0) : 0
         confidenceSum += confidence; confidenceCount += 1
         // Lose the tempo after ~3 s without a clear beat, so the lights stop when the music does.
-        guard best > minLag, confidence >= Self.lockConfidence else {
+        guard best > minLag, confidence >= Float(config.beat_clarity) else {
             weakEstimates += 1
             if weakEstimates >= 3 { period = 0; pendingPeriod = 0 }
             return
@@ -238,7 +257,11 @@ final class Microphone {
     private let config: Config
     private var detector: BeatDetector?
     private(set) var running = false
+    private var wanted = false        // sync wants beats
+    private var monitors = 0          // the Settings meter / calibration only want readings
     var onBeat: ((Beat) -> Void)?
+    var reading: BeatDetector.Reading? { detector?.reading }
+    func resetPeak() { detector?.resetPeak() }
     private var reportTimer: Timer?
 
     init(config: Config) {
@@ -246,11 +269,18 @@ final class Microphone {
         NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange, object: engine, queue: .main) { [weak self] _ in
             guard let self, self.running else { return }
             log("audio configuration changed, restarting input")
-            self.stop(); self.start()
+            self.stopEngine(); self.startEngine()
         }
     }
 
-    func start() {
+    /// Sync on: listen and send beats.
+    func start() { wanted = true; startEngine() }
+    /// Sync off: stop sending beats; keep listening while the Settings meter is open.
+    func stop() { wanted = false; if monitors == 0 { stopEngine() } }
+    func startMonitoring() { monitors += 1; startEngine() }
+    func stopMonitoring() { monitors = max(0, monitors - 1); if monitors == 0 && !wanted { stopEngine() } }
+
+    private func startEngine() {
         guard !running else { return }
         switch AVCaptureDevice.authorizationStatus(for: .audio) {
         case .authorized: break
@@ -258,7 +288,7 @@ final class Microphone {
             log("asking for microphone permission (approve the prompt on this Mac's screen)")
             AVCaptureDevice.requestAccess(for: .audio) { granted in
                 log(granted ? "microphone permission granted" : "microphone permission denied")
-                if granted { DispatchQueue.main.async { self.start() } }
+                if granted { DispatchQueue.main.async { self.startEngine() } }
             }
             return
         default:
@@ -270,7 +300,10 @@ final class Microphone {
         guard format.sampleRate > 0 else { log("no audio input available"); return }
         do {
             let d = try BeatDetector(sampleRate: format.sampleRate, config: config)
-            d.onBeat = { [weak self] beat in self?.onBeat?(beat) }
+            d.onBeat = { [weak self] beat in
+                guard let self else { return }
+                DispatchQueue.main.async { if self.wanted { self.onBeat?(beat) } }
+            }
             detector = d
             input.installTap(onBus: 0, bufferSize: 1024, format: format) { buffer, _ in
                 guard let ch = buffer.floatChannelData?[0] else { return }
@@ -291,7 +324,7 @@ final class Microphone {
         }
     }
 
-    func stop() {
+    private func stopEngine() {
         guard running else { return }
         reportTimer?.invalidate(); reportTimer = nil
         engine.inputNode.removeTap(onBus: 0)

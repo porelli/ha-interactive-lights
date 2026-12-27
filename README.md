@@ -30,7 +30,8 @@ periodically whether screen recording may continue.
   "party mode", say) and that works too.
 - **The app** subscribes to the two sensors over HA's WebSocket API. It opens the microphone only
   while music sync is active and captures the screen only while screen sync is active.
-  - **Beats** (`music_sync_beat` events): bass-band onsets, gated by a tempo estimate
+  - **Beats** (`music_sync_beat` events): bass-band onsets that rise above the room's noise floor
+    (the quiet moments of the last 3 s), gated by a tempo estimate
     (autocorrelation of the onset envelope over the last 6 s, 70–180 BPM) so flashes land on the beat
     and off-beats are skipped unless they're accents. Each event has `strength` (0–1, relative to the
     song's strongest recent hits), `level` (dBFS), `hue` (0–360), `bpm` and `accent`. The hue is a
@@ -99,12 +100,18 @@ triangle = not connected. It's greyed out while a mode is waiting (nothing playi
   labels in HA, so it takes effect at once.
 - **Players:** the media players whose playback starts music sync in Auto mode.
 - **Permissions:** microphone and screen recording status, **Request**, **Open System Settings**.
-- **Tuning:** the knobs below, as sliders.
+- **Tuning:** a live microphone meter (level, the silence gate, a dot on each detected beat, tempo,
+  beat clarity, input volume) and **Calibrate**: 5 s of the room as it usually is, then 12 s of music.
+  It sets the Mac's input volume so music lands around -24 dBFS, puts the silence gate between the
+  room noise and the music when they're far enough apart, and sets beat clarity and the lone-hit
+  threshold above what the room's noise produced. Plus the knobs below, as sliders.
 - **Updates:** version, automatic updates, **Check for Updates…**.
 
 **Configuration** lives in `~/Library/Application Support/music-sync/config.json` (mode 600; it holds
 the token). Music: `sensitivity` (higher = fewer beats), `min_interval` (seconds between beats),
-`min_level_db` (silence gate). Screen: `screen_fps`, `screen_min_change`, `screen_saturation`,
+`min_level_db` (silence gate), `beat_clarity` (0–1: how periodic the onsets must be before the
+tempo locks and beats are sent; room noise sits around 0.1, music with drums 0.3+), `lone_hit_db`
+(without a locked tempo, only hits this far above the bass noise floor count). Screen: `screen_fps`, `screen_min_change`, `screen_saturation`,
 `screen_brightness_gain`, `screen_smoothing`. Entity and event names can be changed too (see
 `helper/Config.swift`).
 

@@ -83,6 +83,7 @@ final class SettingsModel: ObservableObject {
 
     let configPath: String
     let ha: HomeAssistant?
+    let mic: Microphone?
     let discovery = HADiscovery()
     @Published var config: Config
 
@@ -102,10 +103,25 @@ final class SettingsModel: ObservableObject {
     @Published var micStatus = PermissionState.notAsked
     @Published var screenStatus = PermissionState.notAsked
 
-    init(configPath: String, config: Config, ha: HomeAssistant?) {
+    // Microphone meter and calibration (Tuning tab)
+    enum CalibrationStep: Equatable { case idle, quiet, readyForMusic, music, done }
+    @Published var meter = BeatDetector.Reading()
+    @Published var beatFlash = false
+    @Published var inputVolume: Double?
+    @Published var calibration = CalibrationStep.idle
+    @Published var calibrationProgress = 0.0
+    @Published var calibrationResult = ""
+    private var meterTimer: Timer?
+    private var lastBeats = 0
+    private var samples: [BeatDetector.Reading] = []
+    private var quiet: (level: Double, clarity: Double, beats: Int, peak: Double)?
+    static let quietSamples = 50, musicSamples = 120, musicSettle = 40   // at 10 a second
+
+    init(configPath: String, config: Config, ha: HomeAssistant?, mic: Microphone? = nil) {
         self.configPath = configPath
         self.config = config
         self.ha = ha
+        self.mic = mic
         url = config.ha_url.isEmpty ? "" : config.httpBase
         token = config.token
         refreshPermissions()
@@ -292,6 +308,114 @@ final class SettingsModel: ObservableObject {
 
     func openPrivacy(_ pane: String) {
         if let u = URL(string: "x-apple.systempreferences:com.apple.preference.security?\(pane)") { NSWorkspace.shared.open(u) }
+    }
+
+    // MARK: Microphone meter and calibration
+
+    func startMeter() {
+        guard meterTimer == nil, let mic else { return }
+        mic.startMonitoring()
+        inputVolume = InputVolume.decibels
+        meterTimer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in self?.tick() }
+    }
+
+    func stopMeter() {
+        guard let t = meterTimer else { return }
+        t.invalidate(); meterTimer = nil
+        mic?.stopMonitoring()
+        if calibration == .quiet || calibration == .music { calibration = .idle; calibrationResult = "Calibration stopped." }
+    }
+
+    private func tick() {
+        // Stop listening once the Settings window is closed.
+        guard NSApp.windows.contains(where: { $0.title == "TV Lights" && $0.isVisible }) else { stopMeter(); return }
+        let r = mic?.reading ?? BeatDetector.Reading()
+        meter = r
+        if r.beats != lastBeats { lastBeats = r.beats; beatFlash = true }
+        else if beatFlash { beatFlash = false }
+        switch calibration {
+        case .quiet:
+            samples.append(r)
+            calibrationProgress = Double(samples.count) / Double(Self.quietSamples)
+            if samples.count >= Self.quietSamples { finishQuiet() }
+        case .music:
+            samples.append(r)
+            calibrationProgress = Double(samples.count) / Double(Self.musicSamples)
+            if samples.count >= Self.musicSamples { finishMusic() }
+        default: break
+        }
+    }
+
+    /// Step 1: the room as it usually is, with nothing playing.
+    func calibrateQuiet() {
+        startMeter()
+        mic?.resetPeak()
+        samples = []; calibrationProgress = 0; calibrationResult = ""
+        calibration = .quiet
+    }
+
+    private func finishQuiet() {
+        let levels = samples.map(\.level).sorted()
+        quiet = (level: levels[levels.count * 9 / 10],
+                 clarity: samples.map(\.clarity).reduce(0, +) / Double(samples.count),
+                 beats: (samples.last?.beats ?? 0) - (samples.first?.beats ?? 0),
+                 peak: samples.last?.peakContrast ?? 0)
+        calibration = .readyForMusic
+    }
+
+    /// Step 2: music with a beat, at the usual volume.
+    func calibrateMusic() {
+        samples = []; calibrationProgress = 0
+        calibration = .music
+    }
+
+    private func finishMusic() {
+        guard let quiet else { calibration = .idle; return }
+        let settled = Array(samples.dropFirst(Self.musicSettle))
+        let levels = settled.map(\.level).sorted()
+        let musicLevel = levels[levels.count / 2]
+        let musicClarity = settled.map(\.clarity).reduce(0, +) / Double(settled.count)
+        let musicBeats = (settled.last?.beats ?? 0) - (settled.first?.beats ?? 0)
+        var notes: [String] = []
+
+        // 1. Input volume: bring the music to about -24 dBFS, loud enough to read but well clear of
+        //    clipping. It scales the noise just as much, so it doesn't remove noise by itself.
+        var shift = 0.0
+        if let current = InputVolume.decibels, InputVolume.isAdjustable,
+           let applied = InputVolume.set(decibels: current + (-24 - musicLevel)) {
+            shift = applied - current
+            inputVolume = applied
+            notes.append(abs(shift) < 0.5 ? String(format: "Input volume is already right (%.0f dB).", applied)
+                         : String(format: "Input volume %.0f → %.0f dB (applied now).", current, applied))
+        } else {
+            notes.append("This microphone's volume can't be set from software; levels left as they are.")
+        }
+
+        // 2. Silence gate: between the room noise and the music, if they're far enough apart.
+        let noise = quiet.level + shift, music = musicLevel + shift, gap = music - noise
+        if gap >= 6 {
+            config.min_level_db = (noise + min(gap / 2, 6)).rounded()
+            notes.append(String(format: "Silence gate %.0f dBFS (room noise %.0f, music %.0f).", config.min_level_db, noise, music))
+        } else {
+            config.min_level_db = -70
+            notes.append(String(format: "The music is only %.0f dB louder than the room noise at the mic, so level can't tell them apart: the silence gate is off and the beat detection does the filtering.", max(0, gap)))
+        }
+
+        // 3. Beat clarity: noise is irregular, music has a beat. Set the bar between the two.
+        if musicClarity > quiet.clarity + 0.05 {
+            config.beat_clarity = (min(0.45, max(0.12, quiet.clarity + 0.4 * (musicClarity - quiet.clarity))) * 100).rounded() / 100
+            notes.append(String(format: "Beat clarity %.2f (room %.2f, music %.2f).", config.beat_clarity, quiet.clarity, musicClarity))
+        } else {
+            notes.append(String(format: "The music didn't show a clearer beat than the room (%.2f vs %.2f): beat clarity left at %.2f. Try again with a track that has drums.", musicClarity, quiet.clarity, config.beat_clarity))
+        }
+
+        // 4. Lone hits: above the biggest bump the room made on its own.
+        config.lone_hit_db = min(30, max(14, (quiet.peak + 2).rounded()))
+        notes.append(String(format: "Lone-hit threshold %.0f dB (the room's biggest bump was %.0f dB).", config.lone_hit_db, quiet.peak))
+        notes.append(String(format: "Beats heard with the old settings: %d in 5 s of quiet room, %d in %d s of music.", quiet.beats, musicBeats, settled.count / 10))
+        notes.append("Press Save and restart to apply.")
+        calibrationResult = notes.joined(separator: "\n")
+        calibration = .done
     }
 
     func saveTuning() {
@@ -521,10 +645,16 @@ struct TuningTab: View {
 
     var body: some View {
         Form {
+            Section(header: Text("Microphone")) {
+                meter
+                calibrationView
+            }
             Section(header: Text("Music")) {
+                slider("Silence gate", $model.config.min_level_db, -80 ... -20, "%.0f dBFS", hint: "sound quieter than this is ignored (the line on the meter)")
+                slider("Beat clarity", $model.config.beat_clarity, 0.05...0.6, "%.2f", hint: "how steady the rhythm must be before the lights follow; raise it if noise makes them flash")
+                slider("Lone-hit threshold", $model.config.lone_hit_db, 6...30, "%.0f dB", hint: "without a steady beat, only hits this far above the room noise count")
                 slider("Beat sensitivity", $model.config.sensitivity, 0.5...4, "%.1f", hint: "higher = fewer beats")
                 slider("Minimum gap between beats", $model.config.min_interval, 0.1...1, "%.2f s")
-                slider("Silence threshold", $model.config.min_level_db, -80 ... -20, "%.0f dBFS")
             }
             Section(header: Text("Screen")) {
                 slider("Updates per second", $model.config.screen_fps, 1...12, "%.0f")
@@ -533,6 +663,62 @@ struct TuningTab: View {
                 slider("Brightness gain", $model.config.screen_brightness_gain, 0.5...3, "%.2f")
             }
             HStack { Spacer(); Button("Save and restart") { model.saveTuning() } }
+        }
+        .onAppear { model.startMeter() }
+        .onDisappear { model.stopMeter() }
+    }
+
+    /// Live input level (-80...0 dBFS) with the silence gate marked, and a dot that lights on each beat.
+    private var meter: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 8) {
+                GeometryReader { g in
+                    let x = { (db: Double) in g.size.width * CGFloat(min(1, max(0, (db + 80) / 80))) }
+                    ZStack(alignment: .leading) {
+                        RoundedRectangle(cornerRadius: 3).fill(Color.secondary.opacity(0.2))
+                        RoundedRectangle(cornerRadius: 3)
+                            .fill(model.meter.level < model.config.min_level_db ? Color.secondary : (model.meter.level > -6 ? Color.red : Color.green))
+                            .frame(width: x(model.meter.level))
+                        Rectangle().fill(Color.orange).frame(width: 2).offset(x: x(model.config.min_level_db) - 1)
+                    }
+                }.frame(height: 12)
+                Circle().fill(model.beatFlash ? Color.accentColor : Color.secondary.opacity(0.25)).frame(width: 14, height: 14)
+            }
+            Text(String(format: "Level %.0f dBFS · tempo %@ · beat clarity %.2f · input volume %@",
+                        model.meter.level, model.meter.bpm > 0 ? String(format: "%.0f BPM", model.meter.bpm) : "none",
+                        model.meter.clarity, model.inputVolume.map { String(format: "%.0f dB", $0) } ?? "fixed"))
+                .font(.caption).monospacedDigit().foregroundColor(.secondary)
+        }
+    }
+
+    @ViewBuilder private var calibrationView: some View {
+        switch model.calibration {
+        case .idle, .done:
+            HStack(alignment: .top) {
+                Text(model.calibrationResult.isEmpty
+                     ? "Calibrate sets the input volume and the noise filters for this room: 5 s of the room as it usually is, then 12 s of music."
+                     : model.calibrationResult)
+                    .font(.caption).fixedSize(horizontal: false, vertical: true)
+                Spacer()
+                Button(model.calibration == .done ? "Calibrate again" : "Calibrate") { model.calibrateQuiet() }
+            }
+        case .quiet:
+            VStack(alignment: .leading) {
+                Text("Listening to the room… keep it as it usually is, with nothing playing.").font(.caption)
+                ProgressView(value: model.calibrationProgress)
+            }
+        case .readyForMusic:
+            HStack {
+                Text("Now play music with a beat at your usual volume.").font(.caption)
+                Spacer()
+                Button("Music is playing") { model.calibrateMusic() }
+                Button("Cancel") { model.calibration = .idle }
+            }
+        case .music:
+            VStack(alignment: .leading) {
+                Text("Listening to the music…").font(.caption)
+                ProgressView(value: model.calibrationProgress)
+            }
         }
     }
 
