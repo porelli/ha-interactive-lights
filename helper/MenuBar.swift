@@ -31,7 +31,8 @@ final class MenuBar: NSObject, NSMenuDelegate {
         guard configured else { return "Not set up yet: open Settings…" }
         guard connected else { return "Not connected to Home Assistant" }
         switch mode {
-        case "Music": return musicActive ? "Music: following the beat" : "Music: waiting for Spotify"
+        case "Auto": return musicActive ? "Auto: following the beat" : "Auto: waiting for a player to start"
+        case "Music": return "Music: following the beat"
         case "Screen": return screenActive ? "Screen: following the TV picture" : "Screen: waiting for the TV"
         case "On": return "TV lights are on"
         case "Off": return "TV lights are off"
@@ -46,6 +47,7 @@ final class MenuBar: NSObject, NSMenuDelegate {
         else {
             switch mode {
             case "Music": symbol = "music.note"
+            case "Auto": symbol = "music.note.house"
             case "Screen": symbol = screenActive ? "tv.fill" : "tv"
             case "On": symbol = "lightbulb.fill"
             default: symbol = "lightbulb"
@@ -64,7 +66,7 @@ final class MenuBar: NSObject, NSMenuDelegate {
         header.isEnabled = false
         menu.addItem(header)
         menu.addItem(.separator())
-        let options = ha.modeOptions.isEmpty ? ["Off", "On", "Music", "Screen"] : ha.modeOptions
+        let options = ha.modeOptions.isEmpty ? ["Off", "On", "Auto", "Music", "Screen"] : ha.modeOptions
         for option in options {
             let mi = NSMenuItem(title: option, action: #selector(choose(_:)), keyEquivalent: "")
             mi.target = self

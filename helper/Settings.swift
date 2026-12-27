@@ -52,6 +52,16 @@ enum ScreenPosition: String, CaseIterable, Identifiable {
     var label: String? { self == .none ? nil : "screen_sync_\(rawValue)" }
 }
 
+/// A media player that can start music sync in Auto mode (label `music_sync_source`).
+struct PlayerRow: Identifiable, Hashable {
+    let id: String
+    let name: String
+    let detail: String
+    var source: Bool
+    let otherLabels: [String]
+    let original: Set<String>
+}
+
 struct LightRow: Identifiable, Hashable {
     let id: String          // entity_id
     let name: String
@@ -64,8 +74,9 @@ struct LightRow: Identifiable, Hashable {
 
 final class SettingsModel: ObservableObject {
     static let musicLabel = "music_sync"
+    static let sourceLabel = "music_sync_source"
     static let labelNames: [String: String] = [
-        "music_sync": "Music sync",
+        "music_sync": "Music sync", "music_sync_source": "Music sync source",
         "screen_sync_left": "Screen sync left", "screen_sync_right": "Screen sync right",
         "screen_sync_top": "Screen sync top", "screen_sync_all": "Screen sync all",
     ]
@@ -83,6 +94,7 @@ final class SettingsModel: ObservableObject {
 
     // Lights
     @Published var lights: [LightRow] = []
+    @Published var players: [PlayerRow] = []
     @Published var lightsStatus = ""
     @Published var busy = false
 
@@ -164,7 +176,8 @@ final class SettingsModel: ObservableObject {
             do {
                 let states = (try await ha.call(["type": "get_states"]) as? [[String: Any]]) ?? []
                 let lightStates = states.filter { ($0["entity_id"] as? String)?.hasPrefix("light.") == true }
-                let ids = lightStates.compactMap { $0["entity_id"] as? String }
+                let playerStates = states.filter { ($0["entity_id"] as? String)?.hasPrefix("media_player.") == true }
+                let ids = (lightStates + playerStates).compactMap { $0["entity_id"] as? String }
                 let entries = (try await ha.call(["type": "config/entity_registry/get_entries", "entity_ids": ids]) as? [String: Any]) ?? [:]
                 let areas = (try await ha.call(["type": "config/area_registry/list"]) as? [[String: Any]]) ?? []
                 let areaName = Dictionary(uniqueKeysWithValues: areas.compactMap { a -> (String, String)? in
@@ -187,6 +200,23 @@ final class SettingsModel: ObservableObject {
                                          original: Set(labels)))
                 }
                 self.lights = rows.sorted { ($0.area, $0.name) < ($1.area, $1.name) }
+                // Players: skip the long tail of unavailable ones (old Plex clients and so on) unless
+                // they're already chosen.
+                var prows: [PlayerRow] = []
+                for st in playerStates {
+                    guard let id = st["entity_id"] as? String else { continue }
+                    let entry = entries[id] as? [String: Any] ?? [:]
+                    let labels = entry["labels"] as? [String] ?? []
+                    let isSource = labels.contains(Self.sourceLabel)
+                    guard isSource || (st["state"] as? String) != "unavailable" else { continue }
+                    let attrs = st["attributes"] as? [String: Any] ?? [:]
+                    let platform = entry["platform"] as? String ?? ""
+                    prows.append(PlayerRow(id: id, name: attrs["friendly_name"] as? String ?? id,
+                                           detail: [platform, id].filter { !$0.isEmpty }.joined(separator: " · "),
+                                           source: isSource, otherLabels: labels.filter { $0 != Self.sourceLabel },
+                                           original: Set(labels)))
+                }
+                self.players = prows.sorted { ($0.name, $0.id) < ($1.name, $1.id) }
                 let n = rows.filter { $0.music || $0.position != .none }.count
                 self.lightsStatus = "\(rows.count) lights, \(n) taking part."
             } catch {
@@ -202,6 +232,7 @@ final class SettingsModel: ObservableObject {
         busy = true
         lightsStatus = "Saving…"
         let rows = lights
+        let prows = players
         Task { @MainActor in
             do {
                 let existing = (try await ha.call(["type": "config/label_registry/list"]) as? [[String: Any]]) ?? []
@@ -218,7 +249,14 @@ final class SettingsModel: ObservableObject {
                     _ = try await ha.call(["type": "config/entity_registry/update", "entity_id": r.id, "labels": Array(labels).sorted()])
                     changed += 1
                 }
-                self.lightsStatus = changed == 0 ? "No changes." : "Saved \(changed) light\(changed == 1 ? "" : "s")."
+                for p in prows {
+                    var labels = Set(p.otherLabels)
+                    if p.source { labels.insert(Self.sourceLabel) }
+                    guard labels != p.original else { continue }
+                    _ = try await ha.call(["type": "config/entity_registry/update", "entity_id": p.id, "labels": Array(labels).sorted()])
+                    changed += 1
+                }
+                self.lightsStatus = changed == 0 ? "No changes." : "Saved \(changed) change\(changed == 1 ? "" : "s")."
                 self.busy = false
                 self.loadLights()
             } catch {
@@ -278,6 +316,7 @@ struct SettingsView: View {
         TabView {
             ConnectionTab(model: model).tabItem { Text("Connection") }
             LightsTab(model: model).tabItem { Text("Lights") }
+            PlayersTab(model: model).tabItem { Text("Players") }
             PermissionsTab(model: model).tabItem { Text("Permissions") }
             TuningTab(model: model).tabItem { Text("Tuning") }
             UpdatesTab(updates: updates).tabItem { Text("Updates") }
@@ -365,6 +404,34 @@ struct LightsTab: View {
     }
 }
 
+struct PlayersTab: View {
+    @ObservedObject var model: SettingsModel
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("In Auto mode, the lights follow the music while any of these players is playing. In Music mode they always do, whatever the source.")
+                .font(.callout)
+            List {
+                ForEach($model.players) { $row in
+                    HStack {
+                        VStack(alignment: .leading) {
+                            Text(row.name)
+                            Text(row.detail).font(.caption).foregroundColor(.secondary)
+                        }.frame(maxWidth: .infinity, alignment: .leading)
+                        Toggle("Starts Auto", isOn: $row.source)
+                    }
+                }
+            }
+            HStack {
+                Text(model.lightsStatus).font(.callout).foregroundColor(.secondary)
+                Spacer()
+                Button("Reload") { model.loadLights() }.disabled(model.busy)
+                Button("Save") { model.applyLights() }.keyboardShortcut(.defaultAction).disabled(model.busy || model.players.isEmpty)
+            }
+        }
+        .onAppear { if model.players.isEmpty { model.loadLights() } }
+    }
+}
 
 struct PermissionsTab: View {
     @ObservedObject var model: SettingsModel

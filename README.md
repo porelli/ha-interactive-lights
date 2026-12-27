@@ -18,11 +18,12 @@ periodically whether screen recording may continue.
 
 ## How it fits together
 
-- **`input_select.tv_lights_mode`**: Off / On / Music / Screen. Off = the lights off, On = plain
-  warm-white lights, Music / Screen = sync. The app's menu and HA dashboards both switch it, so they
-  always agree.
-- **`binary_sensor.music_sync_active`**: the mode is Music *and* something is playing (for example a
-  Spotify media player).
+- **`input_select.tv_lights_mode`**: Off / On / Auto / Music / Screen. Off = the lights off, On =
+  plain warm-white lights, Auto = follow the music while a chosen player is playing, Music = always
+  follow the music (any source: a record player, a guitar, a party), Screen = follow the TV. The
+  app's menu and HA dashboards both switch it, so they always agree.
+- **`binary_sensor.music_sync_active`**: the mode is Music, or the mode is Auto *and* a media player
+  labelled **Music sync source** is playing (Echo speakers, a Spotify player, …).
 - **`binary_sensor.screen_sync_active`**: the mode is Screen *and* the TV is on.
 - **`light.tv_lights`** (optional): a light group for plain on/off/dimming. Switching it off stops
   any sync; switching it on while the mode is Off sets the mode to On. Put it in another group (a
@@ -40,8 +41,8 @@ periodically whether screen recording may continue.
 - **Automations** (`ha/automations.yaml`):
   - *TV lights sync start*: when a sync starts, snapshots every participating light into
     `scene.tv_lights_before`.
-  - *TV lights sync stop*: when sync pauses while the mode is still Music or Screen (music stopped, TV
-    off), restores the snapshot.
+  - *TV lights sync stop*: when sync pauses while the mode is still Auto or Screen (the players
+    stopped, the TV went off), restores the snapshot.
   - *TV lights mode*: Off turns the lights off; On turns lights that are off or in an effect to
     2700 K, full brightness.
   - *TV lights manual control*: keeps the mode in step with `light.tv_lights`.
@@ -56,7 +57,8 @@ Labels pick the lights, so adding one needs no automation changes:
 - **Music sync**: the light flashes on the beat.
 - **Screen sync left / right / top / all**: the light follows that part of the picture.
 
-The app's Settings window sets these labels for you. For anything that isn't a light (a plug, a
+The app's Settings window sets these labels for you (Lights tab), and the **Music sync source** label
+on media players (Players tab). For anything that isn't a light (a plug, a
 fan), write an automation triggered by the `music_sync_beat` or `screen_sync_colors` event, with the
 matching `_active` sensor as a condition.
 
@@ -85,9 +87,9 @@ screen), hue is 0–360 and sat/val are 0–1000, each as 4 hex digits. For exam
 
 ## The app
 
-Menu bar: the status, the four modes, **Settings…**, **Check for Updates…** and **Quit**. Icon:
-lightbulb = off, filled lightbulb = on, note = music, TV = screen, triangle = not connected. It's
-greyed out while a mode is waiting (nothing playing, TV off).
+Menu bar: the status, the modes, **Settings…**, **Check for Updates…** and **Quit**. Icon:
+lightbulb = off, filled lightbulb = on, house with a note = auto, note = music, TV = screen,
+triangle = not connected. It's greyed out while a mode is waiting (nothing playing, TV off).
 
 **Settings** (opens by itself until it's set up):
 
@@ -95,6 +97,7 @@ greyed out while a mode is waiting (nothing playing, TV off).
   token, with a button that opens HA's token page; **Test**; **Save and restart**.
 - **Lights:** every HA light, with a *Music* switch and a *Screen position*. **Save** writes the
   labels in HA, so it takes effect at once.
+- **Players:** the media players whose playback starts music sync in Auto mode.
 - **Permissions:** microphone and screen recording status, **Request**, **Open System Settings**.
 - **Tuning:** the knobs below, as sliders.
 - **Updates:** version, automatic updates, **Check for Updates…**.

@@ -40,7 +40,7 @@
   mode: single
 - id: '1798341795978'
   alias: TV lights sync stop
-  description: 'A few seconds after music and screen sync pause (Spotify stopped, TV off), restore the lights. Choosing Off or On is handled by "TV lights mode".'
+  description: 'A few seconds after music and screen sync pause (players stopped in Auto, TV off in Screen), restore the lights. Choosing Off or On is handled by "TV lights mode".'
   triggers:
   - trigger: template
     value_template: "{{ is_state('binary_sensor.music_sync_active', 'off') and is_state('binary_sensor.screen_sync_active', 'off') }}"
@@ -51,7 +51,7 @@
     value_template: "{{ states.scene.tv_lights_before is not none }}"
   - condition: state
     entity_id: input_select.tv_lights_mode
-    state: [Music, Screen]
+    state: [Auto, Music, Screen]
   actions:
   - action: scene.turn_on
     target:

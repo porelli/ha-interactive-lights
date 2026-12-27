@@ -7,16 +7,19 @@ input_select:
   tv_lights_mode:
     name: TV lights mode
     icon: mdi:television-ambient-light
-    options: ['Off', 'On', 'Music', 'Screen']
+    options: ['Off', 'On', 'Auto', 'Music', 'Screen']
 
 template:
   - binary_sensor:
-      # Music sync runs while the mode is Music and something is playing.
+      # Music sync runs always in Music mode, and in Auto mode while a media player labelled
+      # "Music sync source" is playing.
       - name: Music sync active
         unique_id: music_sync_active
         state: >-
           {{ is_state('input_select.tv_lights_mode', 'Music')
-             and is_state('media_player.spotify', 'playing') }}
+             or (is_state('input_select.tv_lights_mode', 'Auto')
+                 and label_entities('music_sync_source') | select('match', 'media_player\\.')
+                     | select('is_state', 'playing') | list | count > 0) }}
       # Screen sync runs while the mode is Screen and the TV is on.
       - name: Screen sync active
         unique_id: screen_sync_active
