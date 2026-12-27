@@ -18,6 +18,8 @@ final class HomeAssistant {
     private var generation = 0
     private var pending: [Int: ([String: Any]) -> Void] = [:]
     private(set) var haVersion = ""
+    private(set) var lastError = ""          // why the last connection dropped or failed
+    static let connectionChanged = Notification.Name("HomeAssistantConnectionChanged")
     var isConnected: Bool { authenticated }
     var onStateChange: ((String, String) -> Void)?   // (entity_id, state)
     var onConnectionChange: ((Bool) -> Void)?
@@ -47,7 +49,10 @@ final class HomeAssistant {
         for e in watched { onStateChange?(e, "unavailable") }
         let failed = pending; pending = [:]
         for (_, done) in failed { done(["success": false, "error": ["message": "connection to Home Assistant lost"]]) }
+        authenticated = false
+        lastError = reason == "auth_invalid" ? "Home Assistant rejected the access token" : reason
         onConnectionChange?(false)
+        NotificationCenter.default.post(name: Self.connectionChanged, object: self)
         DispatchQueue.main.asyncAfter(deadline: .now() + seconds) { [weak self] in self?.connect() }
     }
 
@@ -87,7 +92,9 @@ final class HomeAssistant {
             authenticated = true
             haVersion = msg["ha_version"] as? String ?? ""
             log("connected to HA")
+            lastError = ""
             onConnectionChange?(true)
+            NotificationCenter.default.post(name: Self.connectionChanged, object: self)
             subscriptionId = newId()
             send(["id": subscriptionId, "type": "subscribe_entities", "entity_ids": watched])
             lastPong = Date()

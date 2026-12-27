@@ -91,6 +91,11 @@ final class SettingsModel: ObservableObject {
     @Published var url: String
     @Published var token: String
     @Published var testStatus = ""
+    // Live state of the app's own connection (not the Test button's).
+    @Published var connected = false
+    @Published var connectedVersion = ""
+    @Published var connectionError = ""
+    private var connectionObserver: NSObjectProtocol?
     @Published var testing = false
 
     // Lights
@@ -125,6 +130,11 @@ final class SettingsModel: ObservableObject {
         url = config.ha_url.isEmpty ? "" : config.httpBase
         token = config.token
         refreshPermissions()
+        refreshConnection()
+        connectionObserver = NotificationCenter.default.addObserver(forName: HomeAssistant.connectionChanged, object: ha, queue: .main) { [weak self] _ in
+            self?.refreshConnection()
+            self?.testStatus = ""          // the live state is newer than any Test result
+        }
     }
 
     // MARK: Connection
@@ -160,6 +170,12 @@ final class SettingsModel: ObservableObject {
                 }
             }
         }
+    }
+
+    func refreshConnection() {
+        connected = ha?.isConnected ?? false
+        connectedVersion = ha?.haVersion ?? ""
+        connectionError = ha?.lastError ?? ""
     }
 
     func openTokenPage() {
@@ -461,6 +477,7 @@ struct ConnectionTab: View {
     var body: some View {
         VStack(spacing: 0) {
             Form {
+                Section { liveStatus }
                 Section {
                     if discovery.servers.isEmpty {
                         HStack(spacing: 8) {
@@ -520,8 +537,40 @@ struct ConnectionTab: View {
             Label(model.testStatus, systemImage: "xmark.octagon.fill").foregroundColor(.red).lineLimit(2)
         } else if !model.testStatus.isEmpty {
             Label(model.testStatus, systemImage: "info.circle").foregroundColor(.secondary).lineLimit(2)
+        } else if model.connected {
+            Label("Connected", systemImage: "checkmark.circle.fill").foregroundColor(.green)
+        } else if model.config.isConfigured {
+            Label("Not connected", systemImage: "xmark.octagon.fill").foregroundColor(.red)
         } else {
-            Text(model.config.isConfigured ? "Saved settings in use." : "Not set up yet.").foregroundColor(.secondary)
+            Text("Not set up yet.").foregroundColor(.secondary)
+        }
+    }
+
+    /// The app's own connection, live: what the lights depend on.
+    @ViewBuilder private var liveStatus: some View {
+        HStack(spacing: 12) {
+            if model.connected {
+                Image(systemName: "checkmark.circle.fill").font(.title).foregroundColor(.green)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(model.connectedVersion.isEmpty ? "Connected to Home Assistant" : "Connected to Home Assistant \(model.connectedVersion)").bold()
+                    Text(model.config.httpBase).font(.caption).foregroundColor(.secondary)
+                }
+            } else if model.config.isConfigured {
+                Image(systemName: "xmark.octagon.fill").font(.title).foregroundColor(.red)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Not connected to Home Assistant").bold()
+                    Text(model.connectionError.isEmpty ? "Connecting to \(model.config.httpBase)…"
+                         : "\(model.connectionError). Retrying automatically; check the address and token below.")
+                        .font(.caption).foregroundColor(.secondary)
+                }
+            } else {
+                Image(systemName: "circle.dashed").font(.title).foregroundColor(.secondary)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Not set up yet").bold()
+                    Text("Pick your Home Assistant below, add an access token, then Save and restart.").font(.caption).foregroundColor(.secondary)
+                }
+            }
+            Spacer()
         }
     }
 }
