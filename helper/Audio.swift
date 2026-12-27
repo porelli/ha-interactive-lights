@@ -43,7 +43,14 @@ final class BeatDetector {
     private var envelope: [Float] = []             // ~6 s of onset strength, for the tempo
     private let envelopeLength: Int
     private var framesSinceTempo = 0
-    private var period: Double = 0                 // seconds per beat, 0 = unknown
+    private var period: Double = 0                 // seconds per beat, 0 = unknown (no steady beat)
+    private var weakEstimates = 0                  // tempo estimates in a row without a clear beat
+    private var bassHistory: [Float] = []          // ~3 s of bass level, for the noise floor
+    private let bassHistoryLength: Int
+    private(set) var confidence: Float = 0         // how periodic the last few seconds were (0-1)
+    private(set) var confidenceSum: Float = 0
+    private(set) var confidenceCount = 0
+    private(set) var rejectedNoise = 0             // onsets dropped as noise since the last report
     private var pendingPeriod: Double = 0
     private var fluxPeak: Float = 1
     private var beatFlux: Float = 0                // typical flux of recent beats, for accents
@@ -74,11 +81,20 @@ final class BeatDetector {
         toneBins = max(1, Int(100 / binHz))...min(fftSize / 2 - 1, Int(6000 / binHz))
         historyLength = Int(1.5 * frameRate)
         envelopeLength = Int(6 * frameRate)
+        bassHistoryLength = Int(3 * frameRate)
     }
 
     deinit { vDSP_DFT_DestroySetup(dft) }
 
-    func resetReport() { beatsSinceReport = 0; levelSum = 0; frames = 0 }
+    func resetReport() { beatsSinceReport = 0; levelSum = 0; frames = 0; confidenceSum = 0; confidenceCount = 0; rejectedNoise = 0 }
+    var averageConfidence: Float { confidenceCount > 0 ? confidenceSum / Float(confidenceCount) : 0 }
+
+    /// Tempo locks only on a clearly periodic onset pattern; noise, speech and a fan don't reach it.
+    static let lockConfidence: Float = 0.2
+    /// How far (dB) a hit must rise above the bass noise floor: a little with a steady beat (a bass
+    /// line fills the gaps between kicks), a lot without one.
+    static let minContrast: Float = 2
+    static let loneHitContrast: Float = 14
 
     func process(_ input: UnsafePointer<Float>, count: Int) {
         samples.append(contentsOf: UnsafeBufferPointer(start: input, count: count))
@@ -114,6 +130,8 @@ final class BeatDetector {
 
         let flux = max(0, bass - prevBass)
         prevBass = bass
+        bassHistory.append(bass)
+        if bassHistory.count > bassHistoryLength { bassHistory.removeFirst() }
         fluxPeak = max(flux, fluxPeak * 0.997, 1)   // decays over ~5 s
 
         fluxHistory.append(flux)
@@ -133,13 +151,23 @@ final class BeatDetector {
 
         let since = clock - lastBeat
         guard flux > threshold, flux > 1.0, levelDb > config.min_level_db, since >= config.min_interval else { return }
+        // Noise gate: compare with the quiet moments of the last 3 s (the 20th percentile of the bass
+        // level). Steady noise (a fan, traffic, a TV in standby) flickers but never rises far above
+        // it; a kick drum does. Without a steady beat, only a really big hit counts.
+        let floor = bassHistory.sorted()[bassHistory.count / 5]
+        let contrast = bass - floor
+        guard contrast >= (period > 0 ? Self.minContrast : Self.loneHitContrast) else {
+            rejectedNoise += 1
+            return
+        }
         let strength = Double(min(1, flux / fluxPeak))
         // An accent stands out from the song's typical beat (equal kicks are never accents).
         let accent = beatFlux > 0 && flux > 1.4 * beatFlux
         // On the grid: once a tempo is known, only take onsets about a whole number of beats after
         // the last one (skips off-beats, syncopation, hi-hats leaking into the bass band) unless
         // they're accents.
-        if period > 0, !accent {
+        // After a gap of more than 4 beats there's no grid to stay on: the next good hit starts one.
+        if period > 0, !accent, since < 4 * period {
             let beats = since / period
             if beats < 0.8 || abs(beats - beats.rounded()) > 0.2 { return }
         }
@@ -180,7 +208,15 @@ final class BeatDetector {
             let w = Float(exp(-pow(log2(bpmHere / 120), 2) / (2 * 0.6 * 0.6)))
             if sum * w > bestScore { bestScore = sum * w; best = lag }
         }
-        guard best > minLag, ac[best] / e0 > 0.08 else { return }
+        confidence = best > minLag ? max(0, ac[best] / e0) : 0
+        confidenceSum += confidence; confidenceCount += 1
+        // Lose the tempo after ~3 s without a clear beat, so the lights stop when the music does.
+        guard best > minLag, confidence >= Self.lockConfidence else {
+            weakEstimates += 1
+            if weakEstimates >= 3 { period = 0; pendingPeriod = 0 }
+            return
+        }
+        weakEstimates = 0
         // Parabolic refinement of the peak.
         let a = ac[best - 1], b = ac[best], c = ac[best + 1]
         let shift = (a - 2 * b + c) != 0 ? Double(0.5 * (a - c) / (a - 2 * b + c)) : 0
@@ -246,7 +282,7 @@ final class Microphone {
             log("listening (\(Int(format.sampleRate)) Hz)")
             reportTimer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { _ in
                 guard d.frames > 0 else { return }
-                log(String(format: "last minute: %d beats, average level %.0f dBFS, tempo %.0f BPM", d.beatsSinceReport, d.levelSum / Double(d.frames), d.bpm))
+                log(String(format: "last minute: %d beats, average level %.0f dBFS, tempo %.0f BPM, beat clarity %.2f, %d noise onsets ignored", d.beatsSinceReport, d.levelSum / Double(d.frames), d.bpm, d.averageConfidence, d.rejectedNoise))
                 d.resetReport()
             }
         } catch {
