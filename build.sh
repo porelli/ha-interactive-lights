@@ -27,7 +27,8 @@ VERSION="1.$BUILD"
 if [ -n "$(git status --porcelain)" ]; then VERSION="$VERSION-dev"; fi
 
 APP="dist/TV Lights.app"
-rm -rf dist && mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Frameworks"
+rm -rf dist && mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Frameworks" "$APP/Contents/Resources"
+cp helper/Resources/AppIcon.icns "$APP/Contents/Resources/"   # redraw with: swift tools/make-icon.swift helper/Resources/AppIcon.icns
 sed -e "s|@BUILD@|$BUILD|" -e "s|@VERSION@|$VERSION|" -e "s|@FEED_URL@|$FEED_URL|" \
     -e "s|@BUNDLE_ID@|$BUNDLE_ID|" -e "s|@SU_PUBLIC_KEY@|$SU_PUBLIC_KEY|" helper/Info.plist > "$APP/Contents/Info.plist"
 plutil -lint -s "$APP/Contents/Info.plist"
