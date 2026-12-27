@@ -1,0 +1,449 @@
+import AppKit
+import AVFoundation
+import CoreGraphics
+import Foundation
+import Network
+import SwiftUI
+
+// MARK: - Discovery
+
+/// Home Assistant instances on the local network, from their Bonjour adverts (_home-assistant._tcp).
+final class HADiscovery: ObservableObject {
+    struct Server: Identifiable, Hashable { let id: String; let name: String; let url: String }
+    @Published var servers: [Server] = []
+    private var browser: NWBrowser?
+
+    func start() {
+        guard browser == nil else { return }
+        let b = NWBrowser(for: .bonjourWithTXTRecord(type: "_home-assistant._tcp", domain: nil), using: .tcp)
+        b.browseResultsChangedHandler = { [weak self] results, _ in
+            var found: [Server] = []
+            for r in results {
+                guard case .service(let name, _, _, _) = r.endpoint else { continue }
+                var txt: [String: String] = [:]
+                if case .bonjour(let record) = r.metadata { txt = record.dictionary }
+                let url = [txt["internal_url"], txt["base_url"]].compactMap { $0 }.first { !$0.isEmpty } ?? ""
+                guard !url.isEmpty else { continue }
+                found.append(Server(id: name + url, name: txt["location_name"] ?? name, url: url))
+            }
+            DispatchQueue.main.async { self?.servers = found.sorted { $0.name < $1.name } }
+        }
+        b.start(queue: .main)
+        browser = b
+    }
+
+    func stop() { browser?.cancel(); browser = nil }
+}
+
+// MARK: - Model
+
+enum ScreenPosition: String, CaseIterable, Identifiable {
+    case none, left, right, top, all
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .none: return "—"
+        case .left: return "Left"
+        case .right: return "Right"
+        case .top: return "Top"
+        case .all: return "Whole screen"
+        }
+    }
+    var label: String? { self == .none ? nil : "screen_sync_\(rawValue)" }
+}
+
+struct LightRow: Identifiable, Hashable {
+    let id: String          // entity_id
+    let name: String
+    let area: String
+    var music: Bool
+    var position: ScreenPosition
+    let otherLabels: [String]
+    let original: Set<String>
+}
+
+final class SettingsModel: ObservableObject {
+    static let musicLabel = "music_sync"
+    static let labelNames: [String: String] = [
+        "music_sync": "Music sync",
+        "screen_sync_left": "Screen sync left", "screen_sync_right": "Screen sync right",
+        "screen_sync_top": "Screen sync top", "screen_sync_all": "Screen sync all",
+    ]
+
+    let configPath: String
+    let ha: HomeAssistant?
+    let discovery = HADiscovery()
+    @Published var config: Config
+
+    // Connection
+    @Published var url: String
+    @Published var token: String
+    @Published var testStatus = ""
+    @Published var testing = false
+
+    // Lights
+    @Published var lights: [LightRow] = []
+    @Published var lightsStatus = ""
+    @Published var busy = false
+
+    // Permissions
+    @Published var micStatus = ""
+    @Published var screenStatus = ""
+
+    init(configPath: String, config: Config, ha: HomeAssistant?) {
+        self.configPath = configPath
+        self.config = config
+        self.ha = ha
+        url = config.ha_url.isEmpty ? "" : config.httpBase
+        token = config.token
+        refreshPermissions()
+    }
+
+    // MARK: Connection
+
+    /// A discovered server is only an advert on the network: never hand it the saved token. Picking a
+    /// different server clears the token, so it's only sent where the user typed it in themselves.
+    func use(_ server: HADiscovery.Server) {
+        let current = config.ha_url.isEmpty ? "" : config.httpBase
+        if normalized(server.url) != normalized(current) {
+            token = ""
+            testStatus = "Paste a token from \(server.url) to connect to it. Only use a server you recognise: the token is sent to it."
+        }
+        url = server.url
+    }
+
+    private func normalized(_ u: String) -> String {
+        var s = u.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        while s.hasSuffix("/") { s.removeLast() }
+        return s
+    }
+
+    func test() {
+        testing = true
+        testStatus = "Connecting…"
+        let ws = Config.websocketURL(from: url), tok = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        Task {
+            let r = await HomeAssistant.test(url: ws, token: tok)
+            await MainActor.run {
+                self.testing = false
+                switch r {
+                case .success(let v): self.testStatus = "Connected to Home Assistant \(v)"
+                case .failure(let e): self.testStatus = "Failed: \(e.localizedDescription)"
+                }
+            }
+        }
+    }
+
+    func openTokenPage() {
+        var base = url.trimmingCharacters(in: .whitespacesAndNewlines)
+        if base.hasSuffix("/") { base.removeLast() }
+        if !base.hasPrefix("http") { base = "http://" + base }
+        if let u = URL(string: base + "/profile/security") { NSWorkspace.shared.open(u) }
+    }
+
+    /// Save and restart the helper so every part picks up the new settings.
+    func saveAndRestart() {
+        config.ha_url = Config.websocketURL(from: url)
+        config.token = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        do {
+            try config.save(configPath)
+            log("settings saved; restarting")
+            restartViaLaunchd()
+        } catch {
+            testStatus = "Couldn't save: \(error.localizedDescription)"
+        }
+    }
+
+    // MARK: Lights
+
+    func loadLights() {
+        guard let ha, ha.isConnected else { lightsStatus = "Connect to Home Assistant first (Connection tab)."; return }
+        busy = true
+        lightsStatus = "Loading lights…"
+        Task { @MainActor in
+            do {
+                let states = (try await ha.call(["type": "get_states"]) as? [[String: Any]]) ?? []
+                let lightStates = states.filter { ($0["entity_id"] as? String)?.hasPrefix("light.") == true }
+                let ids = lightStates.compactMap { $0["entity_id"] as? String }
+                let entries = (try await ha.call(["type": "config/entity_registry/get_entries", "entity_ids": ids]) as? [String: Any]) ?? [:]
+                let areas = (try await ha.call(["type": "config/area_registry/list"]) as? [[String: Any]]) ?? []
+                let areaName = Dictionary(uniqueKeysWithValues: areas.compactMap { a -> (String, String)? in
+                    guard let id = a["area_id"] as? String, let n = a["name"] as? String else { return nil }; return (id, n) })
+                let devices = (try await ha.call(["type": "config/device_registry/list"]) as? [[String: Any]]) ?? []
+                let deviceArea = Dictionary(uniqueKeysWithValues: devices.compactMap { d -> (String, String)? in
+                    guard let id = d["id"] as? String, let a = d["area_id"] as? String else { return nil }; return (id, a) })
+                var rows: [LightRow] = []
+                for st in lightStates {
+                    guard let id = st["entity_id"] as? String else { continue }
+                    let attrs = st["attributes"] as? [String: Any] ?? [:]
+                    let entry = entries[id] as? [String: Any] ?? [:]
+                    let labels = entry["labels"] as? [String] ?? []
+                    let areaId = (entry["area_id"] as? String) ?? (entry["device_id"] as? String).flatMap { deviceArea[$0] }
+                    let pos = ScreenPosition.allCases.first { $0.label.map(labels.contains) ?? false } ?? .none
+                    rows.append(LightRow(id: id, name: attrs["friendly_name"] as? String ?? id,
+                                         area: areaId.flatMap { areaName[$0] } ?? "",
+                                         music: labels.contains(Self.musicLabel), position: pos,
+                                         otherLabels: labels.filter { Self.labelNames[$0] == nil },
+                                         original: Set(labels)))
+                }
+                self.lights = rows.sorted { ($0.area, $0.name) < ($1.area, $1.name) }
+                let n = rows.filter { $0.music || $0.position != .none }.count
+                self.lightsStatus = "\(rows.count) lights, \(n) taking part."
+            } catch {
+                self.lightsStatus = "Couldn't load lights: \(error.localizedDescription)"
+            }
+            self.busy = false
+        }
+    }
+
+    /// Writes the labels in HA: the automations select lights by label, so this takes effect at once.
+    func applyLights() {
+        guard let ha, ha.isConnected else { lightsStatus = "Not connected to Home Assistant."; return }
+        busy = true
+        lightsStatus = "Saving…"
+        let rows = lights
+        Task { @MainActor in
+            do {
+                let existing = (try await ha.call(["type": "config/label_registry/list"]) as? [[String: Any]]) ?? []
+                let have = Set(existing.compactMap { $0["label_id"] as? String })
+                for (id, name) in Self.labelNames.sorted(by: { $0.key < $1.key }) where !have.contains(id) {
+                    _ = try await ha.call(["type": "config/label_registry/create", "name": name, "icon": "mdi:television-ambient-light"])
+                }
+                var changed = 0
+                for r in rows {
+                    var labels = Set(r.otherLabels)
+                    if r.music { labels.insert(Self.musicLabel) }
+                    if let l = r.position.label { labels.insert(l) }
+                    guard labels != r.original else { continue }
+                    _ = try await ha.call(["type": "config/entity_registry/update", "entity_id": r.id, "labels": Array(labels).sorted()])
+                    changed += 1
+                }
+                self.lightsStatus = changed == 0 ? "No changes." : "Saved \(changed) light\(changed == 1 ? "" : "s")."
+                self.busy = false
+                self.loadLights()
+            } catch {
+                self.lightsStatus = "Couldn't save: \(error.localizedDescription)"
+                self.busy = false
+            }
+        }
+    }
+
+    // MARK: Permissions
+
+    func refreshPermissions() {
+        switch AVCaptureDevice.authorizationStatus(for: .audio) {
+        case .authorized: micStatus = "Allowed"
+        case .denied: micStatus = "Not allowed"
+        case .restricted: micStatus = "Restricted"
+        default: micStatus = "Not asked yet"
+        }
+        screenStatus = CGPreflightScreenCaptureAccess() ? "Allowed" : "Not allowed"
+    }
+
+    func requestMicrophone() {
+        AVCaptureDevice.requestAccess(for: .audio) { _ in DispatchQueue.main.async { self.refreshPermissions() } }
+    }
+
+    func requestScreen() {
+        CGRequestScreenCaptureAccess()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { self.refreshPermissions() }
+    }
+
+    func openPrivacy(_ pane: String) {
+        if let u = URL(string: "x-apple.systempreferences:com.apple.preference.security?\(pane)") { NSWorkspace.shared.open(u) }
+    }
+
+    func saveTuning() {
+        do { try config.save(configPath); log("tuning saved; restarting"); restartViaLaunchd() }
+        catch { lightsStatus = "Couldn't save: \(error.localizedDescription)" }
+    }
+}
+
+/// Restart under launchd (kickstart -k kills this process and starts a fresh one immediately).
+func restartViaLaunchd() {
+    let p = Process()
+    p.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+    p.arguments = ["kickstart", "-k", "gui/\(getuid())/\(agentLabel)"]
+    try? p.run()
+    DispatchQueue.main.asyncAfter(deadline: .now() + 3) { exit(0) }   // not under launchd: just quit
+}
+
+// MARK: - Views
+
+struct SettingsView: View {
+    @ObservedObject var model: SettingsModel
+    @ObservedObject var updates: UpdatesModel
+
+    var body: some View {
+        TabView {
+            ConnectionTab(model: model).tabItem { Text("Connection") }
+            LightsTab(model: model).tabItem { Text("Lights") }
+            PermissionsTab(model: model).tabItem { Text("Permissions") }
+            TuningTab(model: model).tabItem { Text("Tuning") }
+            UpdatesTab(updates: updates).tabItem { Text("Updates") }
+        }
+        .padding()
+        .frame(minWidth: 620, minHeight: 480)
+    }
+}
+
+struct ConnectionTab: View {
+    @ObservedObject var model: SettingsModel
+    @ObservedObject var discovery: HADiscovery
+    init(model: SettingsModel) { self.model = model; self.discovery = model.discovery }
+
+    var body: some View {
+        Form {
+            Section(header: Text("Home Assistant on this network")) {
+                if discovery.servers.isEmpty {
+                    Text("Searching…").foregroundColor(.secondary)
+                } else {
+                    ForEach(discovery.servers) { s in
+                        HStack {
+                            VStack(alignment: .leading) { Text(s.name); Text(s.url).font(.caption).foregroundColor(.secondary) }
+                            Spacer()
+                            Button("Use") { model.use(s) }
+                        }
+                    }
+                }
+            }
+            Section(header: Text("Connection")) {
+                TextField("URL", text: $model.url, prompt: Text("http://homeassistant.local:8123"))
+                SecureField("Access token", text: $model.token)
+                HStack {
+                    Button("Create a token in Home Assistant…") { model.openTokenPage() }.disabled(model.url.isEmpty)
+                    Spacer()
+                    Button("Test") { model.test() }.disabled(model.url.isEmpty || model.token.isEmpty || model.testing)
+                    Button("Save and restart") { model.saveAndRestart() }
+                        .keyboardShortcut(.defaultAction)
+                        .disabled(model.url.isEmpty || model.token.isEmpty)
+                }
+                if !model.testStatus.isEmpty { Text(model.testStatus).font(.callout) }
+                Text("The token needs an admin user: TV Lights fires events and edits light labels. In Home Assistant, open your profile → Security → Long-lived access tokens → Create token, then paste it here.")
+                    .font(.caption).foregroundColor(.secondary)
+            }
+        }
+        .onAppear { discovery.start() }
+        .onDisappear { discovery.stop() }
+    }
+}
+
+struct LightsTab: View {
+    @ObservedObject var model: SettingsModel
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Choose which lights follow the music, and where each one sits around the TV for screen mode.")
+                .font(.callout)
+            HStack {
+                Text("Light").bold().frame(maxWidth: .infinity, alignment: .leading)
+                Text("Music").bold().frame(width: 60)
+                Text("Screen position").bold().frame(width: 150, alignment: .leading)
+            }
+            List {
+                ForEach($model.lights) { $row in
+                    HStack {
+                        VStack(alignment: .leading) {
+                            Text(row.name)
+                            Text(row.area.isEmpty ? row.id : "\(row.area) · \(row.id)").font(.caption).foregroundColor(.secondary)
+                        }.frame(maxWidth: .infinity, alignment: .leading)
+                        Toggle("", isOn: $row.music).labelsHidden().frame(width: 60)
+                        Picker("", selection: $row.position) {
+                            ForEach(ScreenPosition.allCases) { Text($0.title).tag($0) }
+                        }.labelsHidden().frame(width: 150)
+                    }
+                }
+            }
+            HStack {
+                Text(model.lightsStatus).font(.callout).foregroundColor(.secondary)
+                Spacer()
+                Button("Reload") { model.loadLights() }.disabled(model.busy)
+                Button("Save") { model.applyLights() }.keyboardShortcut(.defaultAction).disabled(model.busy || model.lights.isEmpty)
+            }
+        }
+        .onAppear { if model.lights.isEmpty { model.loadLights() } }
+    }
+}
+
+
+struct PermissionsTab: View {
+    @ObservedObject var model: SettingsModel
+
+    var body: some View {
+        Form {
+            Section(header: Text("Microphone (music mode)")) {
+                HStack {
+                    Text(model.micStatus)
+                    Spacer()
+                    Button("Request") { model.requestMicrophone() }
+                    Button("Open System Settings") { model.openPrivacy("Privacy_Microphone") }
+                }
+            }
+            Section(header: Text("Screen Recording (screen mode)")) {
+                HStack {
+                    Text(model.screenStatus)
+                    Spacer()
+                    Button("Request") { model.requestScreen() }
+                    Button("Open System Settings") { model.openPrivacy("Privacy_ScreenCapture") }
+                }
+            }
+            Text("If Request shows no dialog, macOS isn't allowed to ask on this Mac. Turn TV Lights on in System Settings instead (use + and pick TV Lights.app if it isn't listed), then press Refresh.")
+                .font(.caption).foregroundColor(.secondary)
+            Button("Refresh") { model.refreshPermissions() }
+        }
+        .onAppear { model.refreshPermissions() }
+    }
+}
+
+struct TuningTab: View {
+    @ObservedObject var model: SettingsModel
+
+    var body: some View {
+        Form {
+            Section(header: Text("Music")) {
+                slider("Beat sensitivity", $model.config.sensitivity, 0.5...4, "%.1f", hint: "higher = fewer beats")
+                slider("Minimum gap between beats", $model.config.min_interval, 0.1...1, "%.2f s")
+                slider("Silence threshold", $model.config.min_level_db, -80 ... -20, "%.0f dBFS")
+            }
+            Section(header: Text("Screen")) {
+                slider("Updates per second", $model.config.screen_fps, 1...12, "%.0f")
+                slider("Smoothing", $model.config.screen_smoothing, 0.1...1, "%.2f", hint: "1 = none")
+                slider("Saturation boost", $model.config.screen_saturation, 0.5...2, "%.2f")
+                slider("Brightness gain", $model.config.screen_brightness_gain, 0.5...3, "%.2f")
+            }
+            HStack { Spacer(); Button("Save and restart") { model.saveTuning() } }
+        }
+    }
+
+    func slider(_ title: String, _ value: Binding<Double>, _ range: ClosedRange<Double>, _ fmt: String, hint: String? = nil) -> some View {
+        VStack(alignment: .leading) {
+            HStack { Text(title); Spacer(); Text(String(format: fmt, value.wrappedValue)).monospacedDigit() }
+            Slider(value: value, in: range)
+            if let hint { Text(hint).font(.caption).foregroundColor(.secondary) }
+        }
+    }
+}
+
+// MARK: - Window
+
+final class SettingsWindowController {
+    private var window: NSWindow?
+    let model: SettingsModel
+    let updates: UpdatesModel
+
+    init(model: SettingsModel, updates: UpdatesModel) { self.model = model; self.updates = updates }
+
+    func show() {
+        if window == nil {
+            let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 660, height: 520),
+                             styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
+            w.title = "TV Lights"
+            w.isReleasedWhenClosed = false
+            w.contentViewController = NSHostingController(rootView: SettingsView(model: model, updates: updates))
+            w.center()
+            window = w
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        window?.makeKeyAndOrderFront(nil)
+    }
+}

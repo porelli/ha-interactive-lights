@@ -1,0 +1,225 @@
+- id: '1798341795977'
+  alias: TV lights sync start
+  description: 'When music or screen sync starts, snapshot every light that takes part, so it can be restored afterwards.'
+  triggers:
+  - trigger: template
+    value_template: "{{ is_state('binary_sensor.music_sync_active', 'on') or is_state('binary_sensor.screen_sync_active', 'on') }}"
+  conditions:
+  # Only snapshot after a restore. Switching straight from music to screen can blip this trigger, and
+  # snapshotting then would capture the effect colours instead of the lights' normal state.
+  - condition: template
+    value_template: >-
+      {% set epoch = as_datetime('1970-01-01T00:00:00+00:00') %}
+      {{ states.scene.tv_lights_before is none
+         or (state_attr('automation.tv_lights_sync_stop', 'last_triggered') or epoch)
+            > (this.attributes.last_triggered or epoch) }}
+  actions:
+  - action: scene.create
+    data:
+      scene_id: tv_lights_before
+      snapshot_entities: >-
+        {{ (label_entities('music_sync') + label_entities('screen_sync_left') + label_entities('screen_sync_right')
+            + label_entities('screen_sync_top') + label_entities('screen_sync_all'))
+           | select('match', 'light\.') | unique | list }}
+  - variables:
+      music_lights: >-
+        {%- set ns = namespace(l=[]) -%}
+        {%- for l in (label_entities('music_sync') + label_entities('screen_sync_left') + label_entities('screen_sync_right')
+                     + label_entities('screen_sync_top') + label_entities('screen_sync_all')) | select('match', 'light\.') | unique -%}
+          {%- if device_entities(device_id(l)) | select('match', 'text\..*_music$') | list | count > 0 -%}{%- set ns.l = ns.l + [l] -%}{%- endif -%}
+        {%- endfor -%}{{ ns.l }}
+  # Lights with a Tuya music channel switch colour instantly in Music mode; in normal colour mode
+  # they fade, which shows up as lag.
+  - if: "{{ music_lights | count > 0 }}"
+    then:
+    - action: light.turn_on
+      target:
+        entity_id: "{{ music_lights }}"
+      data:
+        effect: Music
+  mode: single
+- id: '1798341795978'
+  alias: TV lights sync stop
+  description: 'A few seconds after music and screen sync pause (Spotify stopped, TV off), restore the lights. Choosing Off or On is handled by "TV lights mode".'
+  triggers:
+  - trigger: template
+    value_template: "{{ is_state('binary_sensor.music_sync_active', 'off') and is_state('binary_sensor.screen_sync_active', 'off') }}"
+    for:
+      seconds: 3
+  conditions:
+  - condition: template
+    value_template: "{{ states.scene.tv_lights_before is not none }}"
+  - condition: state
+    entity_id: input_select.tv_lights_mode
+    state: [Music, Screen]
+  actions:
+  - action: scene.turn_on
+    target:
+      entity_id: scene.tv_lights_before
+  mode: single
+- id: '1798341795979'
+  alias: Music sync beat
+  description: 'On each beat from the Mac helper, flash the music_sync lights in the colour the helper picked from the sound. Strength sets the brightness.'
+  triggers:
+  - trigger: event
+    event_type: music_sync_beat
+  conditions:
+  - condition: state
+    entity_id: binary_sensor.music_sync_active
+    state: 'on'
+  variables:
+    lights: "{{ label_entities('music_sync') | select('match', 'light\\.') | sort }}"
+    base_hue: "{{ trigger.event.data.hue | default(range(0, 360) | random) | int }}"
+    brightness_pct: "{{ (20 + 80 * (trigger.event.data.strength | float(0.5))) | round(0) | int }}"
+  actions:
+  # Each light gets its own shade of the beat's colour, 25 degrees apart and centred on it, so the
+  # lights read as one colour that moves with the music; added lights fit in automatically. Lights
+  # with a Tuya music channel get it there (instant); others get a normal light.turn_on.
+  - repeat:
+      for_each: "{{ lights }}"
+      sequence:
+      - variables:
+          hue: "{{ ((base_hue + (repeat.index - 1 - ((lights | count) - 1) / 2) * 25 + 360) % 360) | round(0) | int }}"
+          music: "{{ device_entities(device_id(repeat.item)) | select('match', 'text\\..*_music$') | first | default('') }}"
+      - if: "{{ music != '' }}"
+        then:
+        - action: text.set_value
+          target:
+            entity_id: "{{ music }}"
+          data:
+            value: "0{{ '%04x' | format(hue) }}03e8{{ '%04x' | format(brightness_pct * 10) }}00000000"
+          continue_on_error: true
+        else:
+        - action: light.turn_on
+          target:
+            entity_id: "{{ repeat.item }}"
+          data:
+            hs_color: "{{ [hue, 100] }}"
+            brightness_pct: "{{ brightness_pct }}"
+            transition: 0
+          continue_on_error: true
+  mode: single
+  max_exceeded: silent
+- id: '1798342259692'
+  alias: Screen sync colours
+  description: 'Apply the TV picture colours sent by the Mac helper. Each zone drives the lights with its screen_sync_<zone> label.'
+  triggers:
+  - trigger: event
+    event_type: screen_sync_colors
+  conditions:
+  - condition: state
+    entity_id: binary_sensor.screen_sync_active
+    state: 'on'
+  variables:
+    zones: "{{ trigger.event.data.zones | default({}) }}"
+  actions:
+  - repeat:
+      for_each: "{{ ['left', 'right', 'top', 'all'] | select('in', zones) | list }}"
+      sequence:
+      - variables:
+          zone: "{{ zones[repeat.item] }}"
+          zone_lights: "{{ label_entities('screen_sync_' ~ repeat.item) | select('match', 'light\\.') | list }}"
+      - repeat:
+          for_each: "{{ zone_lights }}"
+          sequence:
+          - variables:
+              music: "{{ device_entities(device_id(repeat.item)) | select('match', 'text\\..*_music$') | first | default('') }}"
+          - if: "{{ music != '' and zone.h is defined }}"
+            then:
+            - action: text.set_value
+              target:
+                entity_id: "{{ music }}"
+              data:
+                # 1 = the bulb glides to the colour itself (smooth at 8 updates a second); beats use 0 = jump.
+                value: "{{ zone.m | default(1) }}{{ '%04x' | format(zone.h) }}{{ '%04x' | format(zone.s) }}{{ '%04x' | format(zone.v) }}00000000"
+              continue_on_error: true
+            else:
+            - action: light.turn_on
+              target:
+                entity_id: "{{ repeat.item }}"
+              data:
+                rgb_color: "{{ zone.rgb }}"
+                brightness: "{{ zone.brightness }}"
+              continue_on_error: true
+  # Two runs may overlap: one run (about 0.14 s for three bulbs) is longer than the gap between
+  # updates at 12 a second, and with mode single every other update would be dropped.
+  mode: parallel
+  max: 2
+  max_exceeded: silent
+- id: '1798342259693'
+  alias: TV lights mode
+  description: 'Off turns the TV lights off; On makes them plain warm-white lights (lights already on in a normal colour are left as they are).'
+  triggers:
+  - trigger: state
+    entity_id: input_select.tv_lights_mode
+    to: ['Off', 'On']
+  conditions:
+  - condition: template
+    value_template: "{{ trigger.from_state.state not in ['unknown', 'unavailable'] }}"
+  variables:
+    lights: >-
+      {{ (label_entities('music_sync') + label_entities('screen_sync_left') + label_entities('screen_sync_right')
+          + label_entities('screen_sync_top') + label_entities('screen_sync_all'))
+         | select('match', 'light\\.') | unique | list }}
+  actions:
+  # Let a beat or screen update that's already running finish first, so it can't undo this.
+  - if: "{{ trigger.from_state.state in ['Music', 'Screen'] }}"
+    then:
+    - delay:
+        milliseconds: 500
+  # The sync snapshot is stale now; drop it so the next sync takes a fresh one.
+  - if: "{{ states.scene.tv_lights_before is not none }}"
+    then:
+    - action: scene.delete
+      target:
+        entity_id: scene.tv_lights_before
+      continue_on_error: true
+  - if: "{{ trigger.to_state.state == 'Off' }}"
+    then:
+    - action: light.turn_off
+      target:
+        entity_id: "{{ lights }}"
+    else:
+    - variables:
+        to_reset: >-
+          {{ lights | reject('is_state', 'on') | list
+             + lights | select('is_state_attr', 'effect', 'Music') | list
+             + lights | select('is_state_attr', 'effect', 'Scene') | list }}
+    - if: "{{ to_reset | count > 0 }}"
+      then:
+      - action: light.turn_on
+        target:
+          entity_id: "{{ to_reset | unique | list }}"
+        data:
+          color_temp_kelvin: 2700
+          brightness_pct: 100
+  mode: restart
+- id: '1798342259694'
+  alias: TV lights manual control
+  description: 'Keep the mode in step when the TV lights group is switched from a dashboard, a remote or a parent group like Christmas mode: off stops any sync, on while Off means On.'
+  triggers:
+  - trigger: state
+    entity_id: light.tv_lights
+    from: ['on', 'off']
+    to: ['on', 'off']
+  actions:
+  # The sync only ever switches the lights on while the mode is Music/Screen/On, and off while it's
+  # Off, except for the restore after a pause; skip that one so a resumed song syncs again.
+  - if: >-
+      {% set epoch = as_datetime('1970-01-01T00:00:00+00:00') %}
+      {{ trigger.to_state.state == 'off' and not is_state('input_select.tv_lights_mode', 'Off')
+         and now() - (state_attr('automation.tv_lights_sync_stop', 'last_triggered') or epoch) > timedelta(seconds=10) }}
+    then:
+    - action: input_select.select_option
+      target:
+        entity_id: input_select.tv_lights_mode
+      data:
+        option: 'Off'
+  - if: "{{ trigger.to_state.state == 'on' and is_state('input_select.tv_lights_mode', 'Off') }}"
+    then:
+    - action: input_select.select_option
+      target:
+        entity_id: input_select.tv_lights_mode
+      data:
+        option: 'On'
+  mode: queued

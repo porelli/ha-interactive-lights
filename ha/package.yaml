@@ -1,0 +1,45 @@
+# Home Assistant package with the helpers the app and the automations use.
+# Put it in /config/packages/ (with `homeassistant: packages: !include_dir_named packages` in
+# configuration.yaml) and edit the media players and lights below, or create the same helpers in
+# the UI (Settings > Devices & services > Helpers) instead.
+
+input_select:
+  tv_lights_mode:
+    name: TV lights mode
+    icon: mdi:television-ambient-light
+    options: ['Off', 'On', 'Music', 'Screen']
+
+template:
+  - binary_sensor:
+      # Music sync runs while the mode is Music and something is playing.
+      - name: Music sync active
+        unique_id: music_sync_active
+        state: >-
+          {{ is_state('input_select.tv_lights_mode', 'Music')
+             and is_state('media_player.spotify', 'playing') }}
+      # Screen sync runs while the mode is Screen and the TV is on.
+      - name: Screen sync active
+        unique_id: screen_sync_active
+        state: >-
+          {{ is_state('input_select.tv_lights_mode', 'Screen')
+             and is_state('media_player.tv', 'on') }}
+
+light:
+  # Optional: one light for plain on/off/dimming from dashboards. The automations follow it.
+  - platform: group
+    name: TV lights
+    unique_id: tv_lights
+    entities:
+      - light.tv_left
+      - light.tv_right
+      - light.tv_top
+
+recorder:
+  # Up to a dozen events a second; there's no point keeping them.
+  exclude:
+    event_types:
+      - music_sync_beat
+      - screen_sync_colors
+    entities:
+      - automation.music_sync_beat
+      - automation.screen_sync_colours
