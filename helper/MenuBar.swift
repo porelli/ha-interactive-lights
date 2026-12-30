@@ -31,7 +31,7 @@ final class MenuBar: NSObject, NSMenuDelegate {
         guard configured else { return "Not set up yet: open Settings…" }
         guard connected else { return ha.everConnected ? "Reconnecting to Home Assistant…" : "Not connected to Home Assistant" }
         switch mode {
-        case "Auto": return musicActive ? "Auto: following the beat" : "Auto: waiting for a player to start"
+        case "Auto": return screenActive ? "Auto: following the TV picture" : musicActive ? "Auto: following the beat" : "Auto: waiting for a player to start"
         case "Music": return "Music: following the beat"
         case "Screen": return screenActive ? "Screen: following the TV picture" : "Screen: waiting for the TV"
         case "On": return "TV lights are on"
@@ -47,7 +47,7 @@ final class MenuBar: NSObject, NSMenuDelegate {
         else {
             switch mode {
             case "Music": symbol = "music.note"
-            case "Auto": symbol = "music.note.house"
+            case "Auto": symbol = screenActive ? "tv.fill" : "music.note.house"
             case "Screen": symbol = screenActive ? "tv.fill" : "tv"
             case "On": symbol = "lightbulb.fill"
             default: symbol = "lightbulb"

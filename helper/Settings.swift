@@ -52,14 +52,50 @@ enum ScreenPosition: String, CaseIterable, Identifiable {
     var label: String? { self == .none ? nil : "screen_sync_\(rawValue)" }
 }
 
-/// A media player that can start music sync in Auto mode (label `music_sync_source`).
+/// What a media player starts in Auto mode: music sync (label `music_sync_source`) or screen sync
+/// (label `screen_sync_source`).
+enum PlayerRole: String, CaseIterable, Identifiable {
+    case none, music, screen
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .none: return "—"
+        case .music: return "Music"
+        case .screen: return "Screen"
+        }
+    }
+    var label: String? {
+        switch self {
+        case .none: return nil
+        case .music: return SettingsModel.sourceLabel
+        case .screen: return SettingsModel.screenSourceLabel
+        }
+    }
+}
+
 struct PlayerRow: Identifiable, Hashable {
     let id: String
     let name: String
     let detail: String
-    var source: Bool
+    var role: PlayerRole
     let otherLabels: [String]
     let original: Set<String>
+}
+
+/// An entity that can tell whether the TV is on (label `screen_sync_tv`).
+struct TVChoice: Identifiable, Hashable {
+    let id: String
+    let name: String
+    let labels: [String]
+}
+
+/// Settings kept in Home Assistant helpers, so the automations can read them. The app creates
+/// any that are missing when it saves.
+enum HelperSetting {
+    static let screenOffDelay = "input_number.tv_lights_screen_off_delay"
+    static let musicOffDelay = "input_number.tv_lights_music_off_delay"
+    static let autoPriority = "input_select.tv_lights_auto_priority"
+    static let priorities = ["Screen first", "Music first"]
 }
 
 struct LightRow: Identifiable, Hashable {
@@ -75,8 +111,11 @@ struct LightRow: Identifiable, Hashable {
 final class SettingsModel: ObservableObject {
     static let musicLabel = "music_sync"
     static let sourceLabel = "music_sync_source"
+    static let screenSourceLabel = "screen_sync_source"
+    static let tvLabel = "screen_sync_tv"
     static let labelNames: [String: String] = [
         "music_sync": "Music sync", "music_sync_source": "Music sync source",
+        "screen_sync_source": "Screen sync source", "screen_sync_tv": "Screen sync TV",
         "screen_sync_left": "Screen sync left", "screen_sync_right": "Screen sync right",
         "screen_sync_top": "Screen sync top", "screen_sync_all": "Screen sync all",
     ]
@@ -102,6 +141,14 @@ final class SettingsModel: ObservableObject {
     // Lights
     @Published var lights: [LightRow] = []
     @Published var players: [PlayerRow] = []
+    // Players tab: the TV and the settings kept in HA helpers
+    @Published var tvChoices: [TVChoice] = []
+    @Published var tvEntity = ""                    // "" = none: Screen mode always runs
+    private var tvOriginal: [String] = []           // entities that had the TV label when loaded
+    @Published var screenOffDelay = 60.0
+    @Published var musicOffDelay = 3.0
+    @Published var autoPriority = "Screen first"
+    private var helpersLoaded: [String: String] = [:]   // entity_id -> state when loaded
     @Published var lightsStatus = ""
     @Published var busy = false
 
@@ -211,7 +258,25 @@ final class SettingsModel: ObservableObject {
                 let states = (try await ha.call(["type": "get_states"]) as? [[String: Any]]) ?? []
                 let lightStates = states.filter { ($0["entity_id"] as? String)?.hasPrefix("light.") == true }
                 let playerStates = states.filter { ($0["entity_id"] as? String)?.hasPrefix("media_player.") == true }
-                let ids = (lightStates + playerStates).compactMap { $0["entity_id"] as? String }
+                // What can say the TV is on: its media player or remote, a smart plug or a power sensor, or
+                // a switch/binary sensor named after the TV (not the TV lights' own bulbs).
+                let candidates = states.filter { st in
+                    guard let id = st["entity_id"] as? String else { return false }
+                    return ["media_player.", "remote.", "switch.", "binary_sensor."].contains { id.hasPrefix($0) }
+                        && id != "binary_sensor.music_sync_active" && id != "binary_sensor.screen_sync_active"
+                }
+                func looksLikeTV(_ st: [String: Any]) -> Bool {
+                    let id = st["entity_id"] as? String ?? ""
+                    if id.hasPrefix("media_player.") || id.hasPrefix("remote.") { return true }
+                    let attrs = st["attributes"] as? [String: Any] ?? [:]
+                    let name = ((attrs["friendly_name"] as? String ?? "") + " " + id).lowercased()
+                    let cls = attrs["device_class"] as? String ?? ""
+                    let lights = lightStates.compactMap { $0["entity_id"] as? String }.map { String($0.dropFirst(6)) }
+                    let ownBulb = lights.contains { name.contains($0) }
+                    return ["outlet", "power"].contains(cls)
+                        || (!ownBulb && (name.range(of: #"(^|[^a-z])tv([^a-z]|$)"#, options: .regularExpression) != nil || name.contains("television")))
+                }
+                let ids = Array(Set((lightStates + candidates).compactMap { $0["entity_id"] as? String }))
                 let entries = (try await ha.call(["type": "config/entity_registry/get_entries", "entity_ids": ids]) as? [String: Any]) ?? [:]
                 let areas = (try await ha.call(["type": "config/area_registry/list"]) as? [[String: Any]]) ?? []
                 let areaName = Dictionary(uniqueKeysWithValues: areas.compactMap { a -> (String, String)? in
@@ -241,16 +306,41 @@ final class SettingsModel: ObservableObject {
                     guard let id = st["entity_id"] as? String else { continue }
                     let entry = entries[id] as? [String: Any] ?? [:]
                     let labels = entry["labels"] as? [String] ?? []
-                    let isSource = labels.contains(Self.sourceLabel)
-                    guard isSource || (st["state"] as? String) != "unavailable" else { continue }
+                    let role: PlayerRole = labels.contains(Self.screenSourceLabel) ? .screen
+                        : labels.contains(Self.sourceLabel) ? .music : .none
+                    guard role != .none || (st["state"] as? String) != "unavailable" else { continue }
                     let attrs = st["attributes"] as? [String: Any] ?? [:]
                     let platform = entry["platform"] as? String ?? ""
                     prows.append(PlayerRow(id: id, name: attrs["friendly_name"] as? String ?? id,
                                            detail: [platform, id].filter { !$0.isEmpty }.joined(separator: " · "),
-                                           source: isSource, otherLabels: labels.filter { $0 != Self.sourceLabel },
+                                           role: role,
+                                           otherLabels: labels.filter { $0 != Self.sourceLabel && $0 != Self.screenSourceLabel },
                                            original: Set(labels)))
                 }
                 self.players = prows.sorted { ($0.name, $0.id) < ($1.name, $1.id) }
+                // The TV: the entity with the TV label (the first, if several have it).
+                var tvs: [TVChoice] = []
+                for st in candidates {
+                    guard let id = st["entity_id"] as? String else { continue }
+                    let labels = (entries[id] as? [String: Any])?["labels"] as? [String] ?? []
+                    guard labels.contains(Self.tvLabel)
+                          || (looksLikeTV(st) && (st["state"] as? String) != "unavailable") else { continue }
+                    let attrs = st["attributes"] as? [String: Any] ?? [:]
+                    tvs.append(TVChoice(id: id, name: attrs["friendly_name"] as? String ?? id, labels: labels))
+                }
+                self.tvChoices = tvs.sorted { ($0.name, $0.id) < ($1.name, $1.id) }
+                self.tvOriginal = tvs.filter { $0.labels.contains(Self.tvLabel) }.map(\.id).sorted()
+                self.tvEntity = self.tvOriginal.first ?? ""
+                // Settings kept in HA helpers (defaults if they don't exist yet).
+                let stateOf = Dictionary(states.compactMap { st -> (String, String)? in
+                    guard let id = st["entity_id"] as? String, let v = st["state"] as? String else { return nil }; return (id, v) },
+                    uniquingKeysWith: { a, _ in a })
+                self.helpersLoaded = [HelperSetting.screenOffDelay, HelperSetting.musicOffDelay, HelperSetting.autoPriority]
+                    .reduce(into: [:]) { d, id in if let v = stateOf[id] { d[id] = v } }
+                self.screenOffDelay = Double(stateOf[HelperSetting.screenOffDelay] ?? "") ?? 60
+                self.musicOffDelay = Double(stateOf[HelperSetting.musicOffDelay] ?? "") ?? 3
+                self.autoPriority = HelperSetting.priorities.contains(stateOf[HelperSetting.autoPriority] ?? "")
+                    ? stateOf[HelperSetting.autoPriority]! : HelperSetting.priorities[0]
                 let n = rows.filter { $0.music || $0.position != .none }.count
                 self.lightsStatus = "\(rows.count) lights, \(n) taking part."
             } catch {
@@ -285,11 +375,22 @@ final class SettingsModel: ObservableObject {
                 }
                 for p in prows {
                     var labels = Set(p.otherLabels)
-                    if p.source { labels.insert(Self.sourceLabel) }
+                    if let l = p.role.label { labels.insert(l) }
                     guard labels != p.original else { continue }
                     _ = try await ha.call(["type": "config/entity_registry/update", "entity_id": p.id, "labels": Array(labels).sorted()])
                     changed += 1
                 }
+                // The TV label goes on exactly the chosen entity.
+                let wantTV = tvEntity.isEmpty ? [] : [tvEntity]
+                if wantTV != tvOriginal {
+                    for c in tvChoices where wantTV.contains(c.id) != c.labels.contains(Self.tvLabel) {
+                        var labels = Set(c.labels)
+                        if wantTV.contains(c.id) { labels.insert(Self.tvLabel) } else { labels.remove(Self.tvLabel) }
+                        _ = try await ha.call(["type": "config/entity_registry/update", "entity_id": c.id, "labels": Array(labels).sorted()])
+                        changed += 1
+                    }
+                }
+                changed += try await saveHelpers(ha)
                 self.lightsStatus = changed == 0 ? "No changes." : "Saved \(changed) change\(changed == 1 ? "" : "s")."
                 self.busy = false
                 self.loadLights()
@@ -298,6 +399,34 @@ final class SettingsModel: ObservableObject {
                 self.busy = false
             }
         }
+    }
+
+    /// Create any missing helper, then set the ones whose value changed. Returns the number changed.
+    private func saveHelpers(_ ha: HomeAssistant) async throws -> Int {
+        var changed = 0
+        func number(_ id: String, _ name: String, _ value: Double, max: Double, step: Double, icon: String) async throws {
+            if helpersLoaded[id] == nil {
+                _ = try await ha.call(["type": "input_number/create", "name": name, "min": 0, "max": max, "step": step,
+                                       "initial": value, "unit_of_measurement": "s", "mode": "box", "icon": icon])
+                changed += 1
+            } else if Double(helpersLoaded[id] ?? "") != value {
+                _ = try await ha.call(["type": "call_service", "domain": "input_number", "service": "set_value",
+                                       "target": ["entity_id": id], "service_data": ["value": value]])
+                changed += 1
+            }
+        }
+        try await number(HelperSetting.screenOffDelay, "TV lights screen off delay", screenOffDelay, max: 600, step: 5, icon: "mdi:television-off")
+        try await number(HelperSetting.musicOffDelay, "TV lights music off delay", musicOffDelay, max: 120, step: 1, icon: "mdi:music-off")
+        if helpersLoaded[HelperSetting.autoPriority] == nil {
+            _ = try await ha.call(["type": "input_select/create", "name": "TV lights Auto priority",
+                                   "options": HelperSetting.priorities, "initial": autoPriority, "icon": "mdi:swap-vertical"])
+            changed += 1
+        } else if helpersLoaded[HelperSetting.autoPriority] != autoPriority {
+            _ = try await ha.call(["type": "call_service", "domain": "input_select", "service": "select_option",
+                                   "target": ["entity_id": HelperSetting.autoPriority], "service_data": ["option": autoPriority]])
+            changed += 1
+        }
+        return changed
     }
 
     // MARK: Permissions
@@ -461,7 +590,7 @@ struct SettingsView: View {
         TabView {
             ConnectionTab(model: model).tabItem { Text("Connection") }
             LightsTab(model: model).tabItem { Text("Lights") }
-            PlayersTab(model: model).tabItem { Text("Players") }
+            PlayersTab(model: model).tabItem { Text("Players & TV") }
             PermissionsTab(model: model).tabItem { Text("Permissions") }
             TuningTab(model: model).tabItem { Text("Tuning") }
             UpdatesTab(updates: updates).tabItem { Text("Updates") }
@@ -618,28 +747,64 @@ struct PlayersTab: View {
     @ObservedObject var model: SettingsModel
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text("In Auto mode, the lights follow the music while any of these players is playing. In Music mode they always do, whatever the source.")
-                .font(.callout)
-            List {
-                ForEach($model.players) { $row in
-                    HStack {
-                        VStack(alignment: .leading) {
-                            Text(row.name)
-                            Text(row.detail).font(.caption).foregroundColor(.secondary)
-                        }.frame(maxWidth: .infinity, alignment: .leading)
-                        Toggle("Starts Auto", isOn: $row.source)
+        VStack(spacing: 0) {
+            Form {
+                Section {
+                    Picker("TV", selection: $model.tvEntity) {
+                        Text("None: Screen mode always runs").tag("")
+                        ForEach(model.tvChoices) { Text("\($0.name) (\($0.id))").tag($0.id) }
+                    }
+                    delay("Count the TV or a screen player as off after", $model.screenOffDelay, 0...600, step: 5)
+                } header: { Text("Screen") } footer: {
+                    Text("Screen mode follows the TV picture while this TV is on. Some TVs report off for a few seconds while they're on: the lights only stop once it has been off this long, in Screen mode and for screen players in Auto.")
+                }
+                Section {
+                    Picker("When a music and a screen player both play", selection: $model.autoPriority) {
+                        ForEach(HelperSetting.priorities, id: \.self) { Text($0).tag($0) }
+                    }
+                    delay("Restore the lights after the music stops for", $model.musicOffDelay, 0...120, step: 1)
+                } header: { Text("Auto mode") } footer: {
+                    Text("In Auto mode, a playing Music player makes the lights follow the beat and a playing Screen player makes them follow the TV picture. Music mode always follows the beat, whatever plays.")
+                }
+                Section(header: Text("Players")) {
+                    if model.players.isEmpty {
+                        Text(model.busy ? "Loading…" : "No media players found.").foregroundColor(.secondary)
+                    }
+                    ForEach($model.players) { $row in
+                        Picker(selection: $row.role) {
+                            ForEach(PlayerRole.allCases) { Text($0.title).tag($0) }
+                        } label: {
+                            VStack(alignment: .leading) {
+                                Text(row.name)
+                                Text(row.detail).font(.caption).foregroundColor(.secondary)
+                            }
+                        }
+                        .pickerStyle(.segmented)
                     }
                 }
             }
+            .formStyle(.grouped)
+            .scrollIndicators(.visible)
+            Divider()
             HStack {
                 Text(model.lightsStatus).font(.callout).foregroundColor(.secondary)
                 Spacer()
                 Button("Reload") { model.loadLights() }.disabled(model.busy)
                 Button("Save") { model.applyLights() }.keyboardShortcut(.defaultAction).disabled(model.busy || model.players.isEmpty)
             }
+            .padding(12)
         }
         .onAppear { if model.players.isEmpty { model.loadLights() } }
+    }
+
+    private func delay(_ title: String, _ value: Binding<Double>, _ range: ClosedRange<Double>, step: Double) -> some View {
+        Stepper(value: value, in: range, step: step) {
+            HStack {
+                Text(title)
+                Spacer()
+                Text("\(Int(value.wrappedValue)) s").monospacedDigit().foregroundColor(.secondary)
+            }
+        }
     }
 }
 

@@ -1,31 +1,73 @@
 # Home Assistant package with the helpers the app and the automations use.
 # Put it in /config/packages/ (with `homeassistant: packages: !include_dir_named packages` in
-# configuration.yaml) and edit the media players and lights below, or create the same helpers in
+# configuration.yaml) and edit the lights below, or create the same helpers in
 # the UI (Settings > Devices & services > Helpers) instead.
+
+# Labels the app and the templates use (create them in Settings > Areas, labels & zones > Labels;
+# the app's Settings creates and assigns them for you):
+#   music_sync_source   media players that start music sync in Auto mode
+#   screen_sync_source  media players that start screen sync in Auto mode (Plex, Kodi, ...)
+#   screen_sync_tv      the entity that says the TV is on, for Screen mode (none: always on)
+#   music_sync, screen_sync_left/right/top/all  the lights that take part
 
 input_select:
   tv_lights_mode:
     name: TV lights mode
     icon: mdi:television-ambient-light
     options: ['Off', 'On', 'Auto', 'Music', 'Screen']
+  # Which sync Auto mode picks when a music player and a screen player both play.
+  tv_lights_auto_priority:
+    name: TV lights Auto priority
+    icon: mdi:priority-high
+    options: ['Screen first', 'Music first']
+
+input_number:
+  # No `initial:` so the values set in the app survive restarts; set them once after creating
+  # (60 s and 3 s work well).
+  # How long the TV (or a screen player) must be off before the lights are restored. Some TVs
+  # report off for a few seconds while they're on.
+  tv_lights_screen_off_delay:
+    name: TV lights screen off delay
+    icon: mdi:timer-outline
+    min: 0
+    max: 600
+    step: 5
+    unit_of_measurement: s
+    mode: box
+  # How long the music must stop before the lights are restored.
+  tv_lights_music_off_delay:
+    name: TV lights music off delay
+    icon: mdi:timer-outline
+    min: 0
+    max: 120
+    step: 1
+    unit_of_measurement: s
+    mode: box
 
 template:
   - binary_sensor:
-      # Music sync runs always in Music mode, and in Auto mode while a media player labelled
-      # "Music sync source" is playing.
+      # Music sync: always in Music mode; in Auto mode while a "Music sync source" player plays,
+      # unless a "Screen sync source" player plays too and screen goes first.
       - name: Music sync active
         unique_id: music_sync_active
         state: >-
-          {{ is_state('input_select.tv_lights_mode', 'Music')
-             or (is_state('input_select.tv_lights_mode', 'Auto')
-                 and label_entities('music_sync_source') | select('match', 'media_player\\.')
-                     | select('is_state', 'playing') | list | count > 0) }}
-      # Screen sync runs while the mode is Screen and the TV is on.
+          {%- set mode = states('input_select.tv_lights_mode') -%}
+          {%- set music = label_entities('music_sync_source') | select('match', 'media_player\\.') | select('is_state', 'playing') | list | count > 0 -%}
+          {%- set screen = label_entities('screen_sync_source') | select('match', 'media_player\\.') | select('is_state', 'playing') | list | count > 0 -%}
+          {%- set music_first = is_state('input_select.tv_lights_auto_priority', 'Music first') -%}
+          {{ mode == 'Music' or (mode == 'Auto' and music and not (screen and not music_first)) }}
+      # Screen sync: in Screen mode while the "Screen sync TV" entity is on (always, if none is
+      # labelled); in Auto mode while a "Screen sync source" player plays, unless music goes first.
       - name: Screen sync active
         unique_id: screen_sync_active
         state: >-
-          {{ is_state('input_select.tv_lights_mode', 'Screen')
-             and is_state('media_player.tv', 'on') }}
+          {%- set mode = states('input_select.tv_lights_mode') -%}
+          {%- set music = label_entities('music_sync_source') | select('match', 'media_player\\.') | select('is_state', 'playing') | list | count > 0 -%}
+          {%- set screen = label_entities('screen_sync_source') | select('match', 'media_player\\.') | select('is_state', 'playing') | list | count > 0 -%}
+          {%- set music_first = is_state('input_select.tv_lights_auto_priority', 'Music first') -%}
+          {%- set tvs = label_entities('screen_sync_tv') -%}
+          {%- set tv_on = tvs | count == 0 or tvs | reject('is_state', ['off', 'standby', 'unavailable', 'unknown']) | list | count > 0 -%}
+          {{ (mode == 'Screen' and tv_on) or (mode == 'Auto' and screen and not (music and music_first)) }}
 
 light:
   # Optional: one light for plain on/off/dimming from dashboards. The automations follow it.
