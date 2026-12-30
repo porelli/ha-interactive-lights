@@ -641,20 +641,64 @@ func restartViaLaunchd() {
 
 // MARK: - Views
 
+enum SettingsPane: String, CaseIterable, Identifiable {
+    case connection = "Connection", lights = "Lights", players = "Players & TV"
+    case permissions = "Permissions", tuning = "Tuning", updates = "Updates"
+    var id: String { rawValue }
+    var icon: String {
+        switch self {
+        case .connection: return "network"
+        case .lights: return "lightbulb.2"
+        case .players: return "tv"
+        case .permissions: return "lock.shield"
+        case .tuning: return "slider.horizontal.3"
+        case .updates: return "arrow.down.circle"
+        }
+    }
+}
+
+/// Our own tab strip: a SwiftUI TabView puts its tabs in the window toolbar on recent macOS, where
+/// six of them don't fit and all end up behind the toolbar's overflow (>>) button.
 struct SettingsView: View {
     @ObservedObject var model: SettingsModel
     @ObservedObject var updates: UpdatesModel
+    @State private var pane = SettingsPane.connection
 
     var body: some View {
-        TabView {
-            ConnectionTab(model: model).tabItem { Text("Connection") }
-            LightsTab(model: model).tabItem { Text("Lights") }
-            PlayersTab(model: model).tabItem { Text("Players & TV") }
-            PermissionsTab(model: model).tabItem { Text("Permissions") }
-            TuningTab(model: model).tabItem { Text("Tuning") }
-            UpdatesTab(updates: updates).tabItem { Text("Updates") }
+        VStack(spacing: 0) {
+            HStack(spacing: 2) {
+                ForEach(SettingsPane.allCases) { p in
+                    Button { pane = p } label: {
+                        VStack(spacing: 3) {
+                            Image(systemName: p.icon).font(.system(size: 18)).frame(height: 22)
+                            Text(p.rawValue).font(.caption)
+                        }
+                        .frame(minWidth: 76)
+                        .padding(.vertical, 5)
+                        .padding(.horizontal, 4)
+                        .background(RoundedRectangle(cornerRadius: 7).fill(pane == p ? Color.accentColor.opacity(0.18) : .clear))
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundColor(pane == p ? .accentColor : .primary)
+                    .help(p.rawValue)
+                }
+            }
+            .padding(.vertical, 8)
+            Divider()
+            Group {
+                switch pane {
+                case .connection: ConnectionTab(model: model)
+                case .lights: LightsTab(model: model)
+                case .players: PlayersTab(model: model)
+                case .permissions: PermissionsTab(model: model)
+                case .tuning: TuningTab(model: model)
+                case .updates: UpdatesTab(updates: updates)
+                }
+            }
+            .padding()
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .padding()
         .frame(minWidth: 620, minHeight: 480)
     }
 }
