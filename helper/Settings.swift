@@ -4,6 +4,7 @@ import CoreGraphics
 import Foundation
 import Network
 import SwiftUI
+import UniformTypeIdentifiers
 
 // MARK: - Discovery
 
@@ -82,6 +83,13 @@ struct PlayerRow: Identifiable, Hashable {
     let original: Set<String>
 }
 
+/// An app on this Mac and what it starts in Auto mode while it's in front.
+struct AppRow: Identifiable, Hashable {
+    let id: String          // bundle id
+    let name: String
+    var role: PlayerRole
+}
+
 /// An entity that can tell whether the TV is on (label `screen_sync_tv`).
 struct TVChoice: Identifiable, Hashable {
     let id: String
@@ -149,6 +157,8 @@ final class SettingsModel: ObservableObject {
     @Published var musicOffDelay = 3.0
     @Published var autoPriority = "Screen first"
     private var helpersLoaded: [String: String] = [:]   // entity_id -> state when loaded
+    @Published var apps: [AppRow] = []              // apps on this Mac with a role, or running
+    private var appsOriginal: [String: PlayerRole] = [:]
     @Published var lightsStatus = ""
     @Published var busy = false
 
@@ -253,6 +263,7 @@ final class SettingsModel: ObservableObject {
         guard let ha, ha.isConnected else { lightsStatus = "Connect to Home Assistant first (Connection tab)."; return }
         busy = true
         lightsStatus = "Loading lights…"
+        loadApps()
         Task { @MainActor in
             do {
                 let states = (try await ha.call(["type": "get_states"]) as? [[String: Any]]) ?? []
@@ -351,6 +362,53 @@ final class SettingsModel: ObservableObject {
     }
 
     /// Writes the labels in HA: the automations select lights by label, so this takes effect at once.
+    /// Apps with a role, plus the apps running now, so one can be picked while it's open.
+    func loadApps() {
+        let roles = FrontApp.shared.roles
+        var rows: [String: AppRow] = [:]
+        for (id, role) in roles {
+            rows[id] = AppRow(id: id, name: Self.appName(id) ?? id, role: role)
+        }
+        for app in NSWorkspace.shared.runningApplications where app.activationPolicy == .regular {
+            guard let id = app.bundleIdentifier, id != Bundle.main.bundleIdentifier, rows[id] == nil else { continue }
+            rows[id] = AppRow(id: id, name: app.localizedName ?? id, role: .none)
+        }
+        apps = rows.values.sorted { ($0.role == .none ? 1 : 0, $0.name.lowercased()) < ($1.role == .none ? 1 : 0, $1.name.lowercased()) }
+        appsOriginal = roles
+    }
+
+    static func appName(_ bundleId: String) -> String? {
+        guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleId) else { return nil }
+        return FileManager.default.displayName(atPath: url.path).replacingOccurrences(of: ".app", with: "")
+    }
+
+    /// Pick an app that isn't running (a Plex web app, say) to give it a role.
+    func addApp() {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.application]
+        panel.directoryURL = URL(fileURLWithPath: "/Applications")
+        panel.allowsMultipleSelection = true
+        guard panel.runModal() == .OK else { return }
+        for url in panel.urls {
+            guard let id = Bundle(url: url)?.bundleIdentifier, !apps.contains(where: { $0.id == id }) else { continue }
+            let name = FileManager.default.displayName(atPath: url.path).replacingOccurrences(of: ".app", with: "")
+            apps.insert(AppRow(id: id, name: name, role: .screen), at: 0)
+        }
+    }
+
+    /// Saved in config.json (the roles are this Mac's business) and applied at once.
+    private func saveApps() throws -> Int {
+        let roles = Dictionary(uniqueKeysWithValues: apps.filter { $0.role != .none }.map { ($0.id, $0.role) })
+        guard roles != appsOriginal else { return 0 }
+        var onDisk = Config.load(configPath) ?? config      // not the Tuning tab's unsaved edits
+        onDisk.app_roles = roles.mapValues { $0.rawValue }
+        try onDisk.save(configPath)
+        config.app_roles = onDisk.app_roles
+        FrontApp.shared.roles = roles
+        appsOriginal = roles
+        return 1
+    }
+
     func applyLights() {
         guard let ha, ha.isConnected else { lightsStatus = "Not connected to Home Assistant."; return }
         busy = true
@@ -391,6 +449,7 @@ final class SettingsModel: ObservableObject {
                     }
                 }
                 changed += try await saveHelpers(ha)
+                changed += try self.saveApps()
                 self.lightsStatus = changed == 0 ? "No changes." : "Saved \(changed) change\(changed == 1 ? "" : "s")."
                 self.busy = false
                 self.loadLights()
@@ -765,6 +824,22 @@ struct PlayersTab: View {
                     delay("Restore the lights after the music stops for", $model.musicOffDelay, 0...120, step: 1)
                 } header: { Text("Auto mode") } footer: {
                     Text("In Auto mode, a playing Music player makes the lights follow the beat and a playing Screen player makes them follow the TV picture. Music mode always follows the beat, whatever plays.")
+                }
+                Section {
+                    ForEach($model.apps) { $row in
+                        Picker(selection: $row.role) {
+                            ForEach(PlayerRole.allCases) { Text($0.title).tag($0) }
+                        } label: {
+                            VStack(alignment: .leading) {
+                                Text(row.name + (FrontApp.shared.front?.bundleId == row.id ? "  (in front)" : ""))
+                                Text(row.id).font(.caption).foregroundColor(.secondary)
+                            }
+                        }
+                        .pickerStyle(.segmented)
+                    }
+                    Button("Add an app…") { model.addApp() }
+                } header: { Text("Apps on this Mac") } footer: {
+                    Text("In Auto mode, a Screen app in front counts like a playing screen player while the TV is on, and a Music app like a playing music player. The list shows the apps with a role and the ones running now.")
                 }
                 Section(header: Text("Players")) {
                     if model.players.isEmpty {

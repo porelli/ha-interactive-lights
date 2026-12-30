@@ -26,7 +26,11 @@ periodically whether screen recording may continue.
   labelled **Music sync source** is playing (Echo speakers, a Spotify player, …).
 - **`binary_sensor.screen_sync_active`**: the mode is Screen *and* the entity labelled **Screen sync
   TV** is on (always, if nothing has that label), or the mode is Auto *and* a media player labelled
-  **Screen sync source** is playing (Plex, Kodi, …).
+  **Screen sync source** is playing (Plex, Kodi, …) or a Screen app is in front on the Mac while the TV
+  is on. A Music app in front counts like a playing music player.
+- **`input_text.tv_lights_front_app`**: the app in front on the Mac and its role, `<Role>: <name>`
+  (`Screen: Kodi`, `None: Finder`, `None: display asleep`). The app creates it and keeps it current;
+  that's how Kodi or Plex on the Mac can drive Auto mode without an HA media player.
 - **`input_select.tv_lights_auto_priority`**: *Screen first* / *Music first*, for Auto when a music
   player and a screen player play at once.
 - **`input_number.tv_lights_screen_off_delay`** / **`tv_lights_music_off_delay`**: how long screen or
@@ -94,8 +98,8 @@ Needs Home Assistant 2024.10 or later.
 3. Create a long-lived access token (your profile > Security) for the app. Labels and helpers are
    managed through the registry API, which needs an admin user.
 4. In the app's Settings: **Lights** picks the lights (it creates the labels), **Players & TV** picks
-   the TV and each player's role and, on the first **Save**, creates the Auto priority and the two
-   delay helpers.
+   the TV, each player's and app's role and, on the first **Save**, creates the Auto priority and the
+   two delay helpers.
 5. Optional: a dashboard tile for `input_select.tv_lights_mode` with the *Select options* feature,
    and a light tile or button for `light.tv_lights`.
 
@@ -114,8 +118,10 @@ triangle = not connected. It's greyed out while a mode is waiting (nothing playi
 - **Players & TV:** the TV that Screen mode waits for (any media player, remote, plug or TV switch, or
   none) and how long it may report off; for Auto, which sync wins when both kinds of player play and
   how long the music may pause; and each media player's role: *Music* (starts music sync in Auto),
-  *Screen* (starts screen sync in Auto) or none. **Save** writes the labels and helpers in HA,
-  creating the helpers if they're missing.
+  *Screen* (starts screen sync in Auto) or none; the same roles for **apps on this Mac** while
+  they're in front (Kodi, Plex HTPC, VLC, IINA and Infuse default to Screen; **Add an app…** for one
+  that isn't running, a Plex web app say). **Save** writes the labels and helpers in HA, creating the
+  helpers if they're missing; the app roles are kept in `config.json`.
 - **Permissions:** microphone and screen recording status, **Request**, **Open System Settings**.
 - **Tuning:** a live microphone meter (level, the silence gate, a dot on each detected beat, tempo,
   beat clarity, input volume) and **Calibrate**: 5 s of the room as it usually is, then 12 s of music.

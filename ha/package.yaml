@@ -16,33 +16,39 @@ input_select:
     icon: mdi:television-ambient-light
     options: ['Off', 'On', 'Auto', 'Music', 'Screen']
 
-# The app's Settings (Players & TV > Save) creates the other three helpers the automations read:
-# input_select.tv_lights_auto_priority, input_number.tv_lights_screen_off_delay (60 s) and
-# input_number.tv_lights_music_off_delay (3 s). Until then the automations use those defaults.
+# The app creates the other helpers: input_text.tv_lights_front_app when it connects, and on the
+# first Players & TV > Save input_select.tv_lights_auto_priority, input_number.tv_lights_screen_off_delay
+# (60 s) and input_number.tv_lights_music_off_delay (3 s). Until then the automations use those defaults.
 
 template:
   - binary_sensor:
-      # Music sync: always in Music mode; in Auto mode while a "Music sync source" player plays,
-      # unless a "Screen sync source" player plays too and screen goes first.
+      # "music" = a "Music sync source" player is playing or a Music app is in front on the Mac;
+      # "screen" = a "Screen sync source" player is playing, or a Screen app (Kodi, Plex) is in front
+      # while the TV is on. The app reports the front app in input_text.tv_lights_front_app.
+      # Music sync: always in Music mode; in Auto mode on "music", unless "screen" too and screen goes first.
       - name: Music sync active
         unique_id: music_sync_active
         state: >-
           {%- set mode = states('input_select.tv_lights_mode') -%}
-          {%- set music = label_entities('music_sync_source') | select('match', 'media_player\\.') | select('is_state', 'playing') | list | count > 0 -%}
-          {%- set screen = label_entities('screen_sync_source') | select('match', 'media_player\\.') | select('is_state', 'playing') | list | count > 0 -%}
+          {%- set front = states('input_text.tv_lights_front_app') -%}
+          {%- set tvs = label_entities('screen_sync_tv') -%}
+          {%- set tv_on = tvs | count == 0 or tvs | reject('is_state', ['off', 'standby', 'unavailable', 'unknown']) | list | count > 0 -%}
+          {%- set music = front.startswith('Music:') or (label_entities('music_sync_source') | select('match', 'media_player\\.') | select('is_state', 'playing') | list | count > 0) -%}
+          {%- set screen = (front.startswith('Screen:') and tv_on) or (label_entities('screen_sync_source') | select('match', 'media_player\\.') | select('is_state', 'playing') | list | count > 0) -%}
           {%- set music_first = is_state('input_select.tv_lights_auto_priority', 'Music first') -%}
           {{ mode == 'Music' or (mode == 'Auto' and music and not (screen and not music_first)) }}
       # Screen sync: in Screen mode while the "Screen sync TV" entity is on (always, if none is
-      # labelled); in Auto mode while a "Screen sync source" player plays, unless music goes first.
+      # labelled); in Auto mode on "screen", unless "music" too and music goes first.
       - name: Screen sync active
         unique_id: screen_sync_active
         state: >-
           {%- set mode = states('input_select.tv_lights_mode') -%}
-          {%- set music = label_entities('music_sync_source') | select('match', 'media_player\\.') | select('is_state', 'playing') | list | count > 0 -%}
-          {%- set screen = label_entities('screen_sync_source') | select('match', 'media_player\\.') | select('is_state', 'playing') | list | count > 0 -%}
-          {%- set music_first = is_state('input_select.tv_lights_auto_priority', 'Music first') -%}
+          {%- set front = states('input_text.tv_lights_front_app') -%}
           {%- set tvs = label_entities('screen_sync_tv') -%}
           {%- set tv_on = tvs | count == 0 or tvs | reject('is_state', ['off', 'standby', 'unavailable', 'unknown']) | list | count > 0 -%}
+          {%- set music = front.startswith('Music:') or (label_entities('music_sync_source') | select('match', 'media_player\\.') | select('is_state', 'playing') | list | count > 0) -%}
+          {%- set screen = (front.startswith('Screen:') and tv_on) or (label_entities('screen_sync_source') | select('match', 'media_player\\.') | select('is_state', 'playing') | list | count > 0) -%}
+          {%- set music_first = is_state('input_select.tv_lights_auto_priority', 'Music first') -%}
           {{ (mode == 'Screen' and tv_on) or (mode == 'Auto' and screen and not (music and music_first)) }}
 
 light:

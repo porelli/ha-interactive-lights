@@ -28,10 +28,12 @@ struct Config: Codable {
     var screen_saturation: Double = 1.3 // >1 makes the bulbs' colours punchier than the picture
     var screen_brightness_gain: Double = 1.6
     var screen_smoothing: Double = 1.0  // share of the way to the new colour per update (1 = none: the bulbs glide)
+    var app_roles: [String: String]?    // bundle id -> "music" / "screen" for the app in front (nil = the defaults)
 
     enum CodingKeys: String, CodingKey {
         case ha_url, token, active_entity, event_type, min_interval, sensitivity, min_level_db, beat_clarity, lone_hit_db
         case screen_entity, mode_entity, screen_event_type, screen_fps, screen_min_change, screen_saturation, screen_brightness_gain, screen_smoothing
+        case app_roles
     }
 
     init(from decoder: Decoder) throws {
@@ -53,6 +55,7 @@ struct Config: Codable {
         screen_saturation = try c.decodeIfPresent(Double.self, forKey: .screen_saturation) ?? screen_saturation
         screen_brightness_gain = try c.decodeIfPresent(Double.self, forKey: .screen_brightness_gain) ?? screen_brightness_gain
         screen_smoothing = try c.decodeIfPresent(Double.self, forKey: .screen_smoothing) ?? screen_smoothing
+        app_roles = try c.decodeIfPresent([String: String].self, forKey: .app_roles)
     }
 }
 

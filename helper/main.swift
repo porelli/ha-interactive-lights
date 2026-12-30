@@ -108,7 +108,11 @@ if args.contains("--listen") {
     updates.start()
     mic.onBeat = { beat in ha.fire(config.event_type, beat.payload) }   // already on the main queue
     screen.onColors = { zones in ha.fire(config.screen_event_type, ["zones": zones.mapValues { $0.payload }]) }
-    ha.onConnectionChange = { menuBar.connected = $0 }
+    ha.onConnectionChange = { up in
+        menuBar.connected = up
+        if up { FrontApp.shared.connected() }
+    }
+    FrontApp.shared.start(ha: ha, roles: config.app_roles)
     ha.onStateChange = { entity, state in
         let on = state == "on"
         if entity == config.active_entity {
