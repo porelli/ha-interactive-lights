@@ -83,14 +83,20 @@ screen), hue is 0–360 and sat/val are 0–1000, each as 4 hex digits. For exam
 
 ## Home Assistant setup
 
-1. Create the helpers: copy `ha/package.yaml` into `/config/packages/` and edit the media players and
-   lights in it, or make the same helpers in the UI. It also excludes the events and the two busy
-   automations from the recorder.
+Needs Home Assistant 2024.10 or later.
+
+1. Create the helpers and the two sensors: copy `ha/package.yaml` into `/config/packages/` (with
+   `homeassistant: packages: !include_dir_named packages` in `configuration.yaml`) and edit the
+   lights of the `light.tv_lights` group, or make the same helpers in the UI. It also excludes the
+   events and the two busy automations from the recorder. Restart HA.
 2. Add the automations in `ha/automations.yaml` to `/config/automations.yaml` (or paste them one at
    a time into the automation editor's YAML mode) and reload automations.
-3. Create a long-lived access token (your profile > Security) for the app. Labels are managed through
-   the registry API, which needs an admin user.
-4. Optional: a dashboard tile for `input_select.tv_lights_mode` with the *Select options* feature,
+3. Create a long-lived access token (your profile > Security) for the app. Labels and helpers are
+   managed through the registry API, which needs an admin user.
+4. In the app's Settings: **Lights** picks the lights (it creates the labels), **Players & TV** picks
+   the TV and each player's role and, on the first **Save**, creates the Auto priority and the two
+   delay helpers.
+5. Optional: a dashboard tile for `input_select.tv_lights_mode` with the *Select options* feature,
    and a light tile or button for `light.tv_lights`.
 
 ## The app

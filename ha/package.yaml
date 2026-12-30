@@ -15,34 +15,10 @@ input_select:
     name: TV lights mode
     icon: mdi:television-ambient-light
     options: ['Off', 'On', 'Auto', 'Music', 'Screen']
-  # Which sync Auto mode picks when a music player and a screen player both play.
-  tv_lights_auto_priority:
-    name: TV lights Auto priority
-    icon: mdi:priority-high
-    options: ['Screen first', 'Music first']
 
-input_number:
-  # No `initial:` so the values set in the app survive restarts; set them once after creating
-  # (60 s and 3 s work well).
-  # How long the TV (or a screen player) must be off before the lights are restored. Some TVs
-  # report off for a few seconds while they're on.
-  tv_lights_screen_off_delay:
-    name: TV lights screen off delay
-    icon: mdi:timer-outline
-    min: 0
-    max: 600
-    step: 5
-    unit_of_measurement: s
-    mode: box
-  # How long the music must stop before the lights are restored.
-  tv_lights_music_off_delay:
-    name: TV lights music off delay
-    icon: mdi:timer-outline
-    min: 0
-    max: 120
-    step: 1
-    unit_of_measurement: s
-    mode: box
+# The app's Settings (Players & TV > Save) creates the other three helpers the automations read:
+# input_select.tv_lights_auto_priority, input_number.tv_lights_screen_off_delay (60 s) and
+# input_number.tv_lights_music_off_delay (3 s). Until then the automations use those defaults.
 
 template:
   - binary_sensor:
